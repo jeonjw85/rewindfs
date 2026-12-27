@@ -1,5 +1,6 @@
 #include <rewind/watch.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -9,7 +10,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
-#include <unordered_set>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -21,6 +22,10 @@
 #include <rewind/types.hpp>
 
 namespace rewindfs::watch {
+
+bool is_ignorable_clone_event(uint32_t flags, uint64_t event_id, uint64_t watermark) {
+    return (flags & static_cast<uint32_t>(kFSEventStreamEventFlagItemCloned)) != 0 && event_id <= watermark;
+}
 
 WatchAction debounce_decide(const DebounceState& state, std::chrono::steady_clock::time_point now,
                             int debounce_ms, int max_wait_ms) {
@@ -43,6 +48,9 @@ namespace fs = std::filesystem;
 constexpr uint64_t kTimerIntervalNs = 25ull * NSEC_PER_MSEC;
 constexpr uint64_t kTimerLeewayNs = 5ull * NSEC_PER_MSEC;
 constexpr CFTimeInterval kFSEventsLatency = 0.3;
+// 스냅샷 완료 직후 FSEventsGetCurrentEventId()가 clonefile 이벤트 id를 다
+// 반영하기까지의 실측 지연(최대 ~15 id, 10ms 내 확정)을 덮는 대기 시간.
+constexpr int kWatermarkSettleMs = 20;
 
 struct WatchState {
     const store::Root* root = nullptr;
@@ -54,6 +62,9 @@ struct WatchState {
     size_t pending_events = 0;
     bool pending_removed = false;
     std::string removed_path;
+    // 이 값 이하 id의 ItemCloned 이벤트는 직전 auto 스냅샷의 clonefile 부작용으로
+    // 보고 버린다. 자동 스냅샷 직후 갱신된다.
+    uint64_t watermark = 0;
 };
 
 void notice(const std::string& line) {
@@ -104,47 +115,27 @@ std::optional<std::string> relative_event_path(const std::string& event_path, co
 void on_events(WatchState& state, size_t num_events, char* const* paths,
                const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[]) {
     const auto now = std::chrono::steady_clock::now();
-
-    std::vector<std::optional<std::string>> rels(num_events);
-    // 자동 스냅샷이 clonefile을 호출하면 APFS는 원본 경로에도 ItemCloned 이벤트를
-    // 만들고, 그 바로 다음 이벤트 id로 .rewind/... 복제본 이벤트를 남긴다.
-    // (원본 이벤트 id == 복제본 이벤트 id - 1) 복제본 쪽 .rewind 이벤트의 바로 앞
-    // id를 가진 원본 경로 이벤트는 우리 스냅샷의 부작용이므로 버린다. 같은 경로에
-    // 실제 사용자 변경이 겹치면 FSEvents가 더 뒤의 id로 합치므로 보존된다.
-    std::unordered_set<FSEventStreamEventId> self_clone_dest_ids;
-    for (size_t k = 0; k < num_events; ++k) {
-        if (paths[k] == nullptr) {
-            continue;
-        }
-        rels[k] = relative_event_path(paths[k], state.root_prefix);
-        if (!rels[k].has_value() || !is_under_dot_rewind(*rels[k])) {
-            continue;
-        }
-        if ((flags[k] & kFSEventStreamEventFlagItemCloned) != 0) {
-            self_clone_dest_ids.insert(ids[k]);
-        }
-    }
-
     size_t accepted = 0;
     bool removed = false;
     std::string removed_rel;
     for (size_t k = 0; k < num_events; ++k) {
-        if (!rels[k].has_value() || rels[k]->empty()) {
-            continue;  // root 자체 이벤트(RootChanged 등)는 무시
-        }
-        const std::string& rel = *rels[k];
-        if (is_under_dot_rewind(rel) || state.rules.is_under_excluded(rel)) {
+        if (paths[k] == nullptr) {
             continue;
         }
-        const FSEventStreamEventFlags f = flags[k];
-        if ((f & kFSEventStreamEventFlagItemCloned) != 0 &&
-            self_clone_dest_ids.find(ids[k] + 1) != self_clone_dest_ids.end()) {
-            continue;  // 자동 스냅샷 clonefile이 만든 원본 경로 부작용 이벤트
+        const std::optional<std::string> rel = relative_event_path(paths[k], state.root_prefix);
+        if (!rel.has_value() || rel->empty()) {
+            continue;  // root 자체 이벤트(RootChanged 등)는 무시
+        }
+        if (is_under_dot_rewind(*rel) || state.rules.is_under_excluded(*rel)) {
+            continue;
+        }
+        if (is_ignorable_clone_event(flags[k], ids[k], state.watermark)) {
+            continue;  // 직전 auto 스냅샷의 clonefile이 만든 원본 경로 부작용
         }
         ++accepted;
-        if ((f & (kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed)) != 0) {
+        if ((flags[k] & (kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed)) != 0) {
             removed = true;
-            removed_rel = rel;
+            removed_rel = *rel;
         }
     }
     if (accepted == 0) {
@@ -185,15 +176,31 @@ void take_snapshot(WatchState& state) {
         }
     }
 
+    std::string snapshot_id;
+    std::string failure;
     try {
         store::CreateOptions opts;
         opts.kind = SnapshotKind::Auto;
         opts.message = "auto (" + std::to_string(events) + " events)";
-        const store::CreatedSnapshot created = store::create_snapshot(root, opts);
-        notice("[" + timestamp() + "] snapshot " + created.id + " (auto, " + std::to_string(events) +
-               " events)");
+        snapshot_id = store::create_snapshot(root, opts).id;
     } catch (const std::exception& e) {
-        notice("[" + timestamp() + "] warning: auto 스냅샷 실패: " + std::string(e.what()));
+        failure = e.what();
+    }
+
+    // 성공/실패와 무관하게 이번 스냅샷 시도의 clonefile이 남긴 원본 경로
+    // ItemCloned 이벤트(id가 잠시 뒤 확정될 수 있음)를 모두 덮도록 워터마크를
+    // 갱신한다. 이 시점 이후의 변경은 더 큰 id를 받아 유지된다.
+    std::this_thread::sleep_for(std::chrono::milliseconds(kWatermarkSettleMs));
+    const FSEventStreamEventId current = FSEventsGetCurrentEventId();
+    if (current != kFSEventStreamEventIdSinceNow) {
+        state.watermark = std::max(state.watermark, static_cast<uint64_t>(current));
+    }
+
+    if (failure.empty()) {
+        notice("[" + timestamp() + "] snapshot " + snapshot_id + " (auto, " + std::to_string(events) +
+               " events)");
+    } else {
+        notice("[" + timestamp() + "] warning: auto 스냅샷 실패: " + failure);
     }
 }
 

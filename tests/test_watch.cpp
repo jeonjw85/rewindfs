@@ -1,9 +1,12 @@
 #include <doctest/doctest.h>
 #include <nlohmann/json.hpp>
+#include <CoreServices/CoreServices.h>
 #include <rewind/watch.hpp>
 #include <rewind/store.hpp>
 #include <fstream>
 #include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include "helpers.hpp"
 using namespace rewindfs; using namespace rewindfs::watch; using namespace rewindfs::store; namespace fs = std::filesystem;
 
@@ -21,6 +24,33 @@ TEST_CASE("debounce_decide pure state machine") {
     CHECK(debounce_decide(s, t0 + milliseconds(30000), 2000, 30000) == WatchAction::Snapshot);
     s.last_event = t0 + milliseconds(28000);
     CHECK(debounce_decide(s, t0 + milliseconds(29500), 2000, 30000) == WatchAction::Wait);
+}
+
+TEST_CASE("is_ignorable_clone_event watermark predicate") {
+    CHECK(is_ignorable_clone_event(kFSEventStreamEventFlagItemCloned, 5, 10) == true);
+    CHECK(is_ignorable_clone_event(kFSEventStreamEventFlagItemCloned, 11, 10) == false);
+    CHECK(is_ignorable_clone_event(kFSEventStreamEventFlagItemCloned | kFSEventStreamEventFlagItemModified, 5,
+                                   10) == true);
+    CHECK(is_ignorable_clone_event(kFSEventStreamEventFlagItemModified, 5, 10) == false);
+    CHECK(is_ignorable_clone_event(0, 0, 0) == false);
+    // watermark 이후의 ItemCloned(사용자 cp -c 목적지/편집)과 경계값은 유지된다.
+    CHECK(is_ignorable_clone_event(kFSEventStreamEventFlagItemCloned, 10, 10) == true);
+    CHECK(is_ignorable_clone_event(kFSEventStreamEventFlagItemCloned | kFSEventStreamEventFlagItemCreated, 11,
+                                   10) == false);
+}
+
+// 셸을 거치지 않고 /bin/cp -c (clonefile)를 실행한다.
+static void run_copy_clone(const fs::path& src, const fs::path& dst) {
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        ::execl("/bin/cp", "cp", "-c", src.c_str(), dst.c_str(), static_cast<char*>(nullptr));
+        ::_exit(127);
+    }
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    REQUIRE(WIFEXITED(status));
+    REQUIRE(WEXITSTATUS(status) == 0);
 }
 
 static std::vector<std::string> auto_ids(const fs::path& root) {
@@ -43,9 +73,28 @@ TEST_CASE("watch snapshots on change, ignores excluded and .rewind, emits deleti
     sleep_ms(800); pump(proc); CHECK(auto_ids(t.path).size() == n1);             // .rewind 쓰기로 인한 자기 트리거 없음
     { std::ofstream(t.path / "node_modules" / "x.js") << "x"; }
     sleep_ms(800); pump(proc); CHECK(auto_ids(t.path).size() == n1);             // 제외 경로 무시
+
+    // 사용자 cp -c (clonefile)는 watermark 이후 id의 ItemCloned 이벤트로 감지되어야 한다.
+    run_copy_clone(t.path / "a.txt", t.path / "a-clone.txt");
+    wait_until([&] { return auto_ids(t.path).size() > n1; }, 5000);
+    auto ids_after_clone = auto_ids(t.path);
+    CHECK(ids_after_clone.size() == n1 + 1);
+    if (!ids_after_clone.empty()) {
+        CHECK(fs::exists(t.path / ".rewind" / "snapshots" / ids_after_clone[0] / "tree" / "a-clone.txt"));
+    }
+    size_t n2 = auto_ids(t.path).size();
+    sleep_ms(800); pump(proc); CHECK(auto_ids(t.path).size() == n2);             // 클론 감지 스냅샷 후 자기 트리거 없음
+
+    // 이미 클론된 파일에 대한 일반 쓰기(ItemCloned + id > watermark)도 감지되어야 한다.
+    { std::ofstream(t.path / "a-clone.txt") << "edited"; }
+    wait_until([&] { return auto_ids(t.path).size() > n2; }, 5000);
+    CHECK(auto_ids(t.path).size() > n2);
+    size_t n3 = auto_ids(t.path).size();
+    sleep_ms(800); pump(proc); CHECK(auto_ids(t.path).size() == n3);             // 편집 감지 스냅샷 후 자기 트리거 없음
+
     auto prev = auto_ids(t.path)[0];
     { std::ofstream(t.path / "b.txt") << "b1"; } fs::remove(t.path / "a.txt");
-    wait_until([&] { return auto_ids(t.path).size() > n1; }, 5000);
+    wait_until([&] { return auto_ids(t.path).size() > n3; }, 5000);
     wait_until([&] { pump(proc); return proc.err.find("hint:") != std::string::npos; }, 5000);
     CHECK(proc.err.find(prev) != std::string::npos);                               // 삭제 힌트가 직전 스냅샷 id 안내
     kill(proc.pid, SIGTERM);

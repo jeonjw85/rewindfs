@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 
 #include <rewind/store.hpp>
 
@@ -18,6 +19,11 @@ struct DebounceState {
 };
 
 enum class WatchAction { Wait, Snapshot };
+
+// FSEvents가 clonefile() 때문에 원본 경로에 남기는 ItemCloned 이벤트가 우리
+// 스냅샷의 부작용인지 판별한다. 워터마크 이하 id의 ItemCloned 이벤트는 버리고,
+// watermark 이후 id의 이벤트(사용자 편집/사용자 cp -c 포함)는 유지한다.
+bool is_ignorable_clone_event(uint32_t flags, uint64_t event_id, uint64_t watermark);
 
 // dirty가 아니면 Wait. 마지막 이벤트로부터 debounce_ms 이상(등호 포함) 지났거나
 // 첫 dirty로부터 max_wait_ms 이상 지났으면 Snapshot, 그 외 Wait.
