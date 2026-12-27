@@ -1,0 +1,523 @@
+#include <rewind/store.hpp>
+
+#include <rewind/fsops.hpp>
+#include <rewind/ignore.hpp>
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+#include <ctime>
+#include <iostream>
+#include <random>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace rewindfs::store {
+
+namespace {
+
+namespace fs = std::filesystem;
+
+constexpr const char* kNotInitialized = ".rewind를 찾을 수 없습니다 — 먼저 'rewind init'을 실행하세요";
+
+Root make_root_canonical(const fs::path& p) {
+    Root r;
+    r.path = p;
+    return r;
+}
+
+[[noreturn]] void throw_errno(const fs::path& path, int err) {
+    throw Error(std::string(std::strerror(err)) + " — " + path.string());
+}
+
+bool has_gitignore_line(const std::string& content, const std::string& line) {
+    size_t start = 0;
+    while (start <= content.size()) {
+        size_t nl = content.find('\n', start);
+        if (nl == std::string::npos) {
+            nl = content.size();
+        }
+        std::string current = content.substr(start, nl - start);
+        if (!current.empty() && current.back() == '\r') {
+            current.pop_back();
+        }
+        if (current == line) {
+            return true;
+        }
+        if (nl == content.size()) {
+            break;
+        }
+        start = nl + 1;
+    }
+    return false;
+}
+
+void ensure_gitignore(const fs::path& path) {
+    const std::string line = ".rewind/";
+    std::error_code ec;
+    const bool exists = fs::exists(path, ec);
+    if (ec) {
+        throw Error(ec.message() + " — " + path.string());
+    }
+    std::string content;
+    if (exists) {
+        if (!fs::is_regular_file(path, ec)) {
+            return;  // .gitignore가 파일이 아니면 건드리지 않는다
+        }
+        content = fsops::read_file(path);
+    }
+    if (has_gitignore_line(content, line)) {
+        return;
+    }
+    if (!content.empty() && content.back() != '\n') {
+        content.push_back('\n');
+    }
+    content += line;
+    content.push_back('\n');
+    fsops::atomic_write_file(path, content);
+}
+
+}  // namespace
+
+Lock::Lock(const Root& root, bool exclusive, int timeout_ms) {
+    const fs::path lock_path = root.lock_path();
+    fd_ = ::open(lock_path.c_str(), O_RDWR | O_CREAT, 0600);
+    if (fd_ < 0) {
+        throw_errno(lock_path, errno);
+    }
+    const int op = (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB;
+    const auto timeout = std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 0);
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (true) {
+        if (::flock(fd_, op) == 0) {
+            return;
+        }
+        const int err = errno;
+        if (err == EINTR) {
+            continue;
+        }
+        if (err != EWOULDBLOCK && err != EAGAIN) {
+            ::close(fd_);
+            fd_ = -1;
+            throw_errno(lock_path, err);
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            ::close(fd_);
+            fd_ = -1;
+            throw Error("다른 rewind 작업이 진행 중입니다 (lock: " + lock_path.string() + ")");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+
+Lock::~Lock() {
+    if (fd_ >= 0) {
+        ::close(fd_);
+    }
+}
+
+std::optional<Root> find_root(const fs::path& start) {
+    std::error_code ec;
+    fs::path p = fs::weakly_canonical(start, ec);
+    if (ec) {
+        p = fs::absolute(start, ec);
+        if (ec) {
+            return std::nullopt;
+        }
+    }
+    if (p.empty()) {
+        return std::nullopt;
+    }
+    std::error_code st_ec;
+    const fs::file_status st = fs::status(p, st_ec);
+    if (!st_ec && fs::exists(st) && !fs::is_directory(st)) {
+        p = p.parent_path();
+    }
+    while (!p.empty()) {
+        std::error_code e;
+        if (fs::is_directory(p / ".rewind", e)) {
+            std::error_code cec;
+            fs::path canon = fs::canonical(p, cec);
+            if (cec) {
+                return std::nullopt;
+            }
+            return make_root_canonical(canon);
+        }
+        const fs::path parent = p.parent_path();
+        if (parent == p) {
+            break;
+        }
+        p = parent;
+    }
+    return std::nullopt;
+}
+
+Root resolve_root(const std::optional<fs::path>& root_flag) {
+    std::optional<Root> found;
+    if (root_flag.has_value()) {
+        std::error_code ec;
+        fs::path base = fs::weakly_canonical(*root_flag, ec);
+        if (ec) {
+            base = fs::absolute(*root_flag, ec);
+        }
+        if (!ec && !base.empty()) {
+            std::error_code e;
+            if (fs::is_directory(base / ".rewind", e)) {
+                std::error_code cec;
+                fs::path canon = fs::canonical(base, cec);
+                if (!cec) {
+                    found = make_root_canonical(canon);
+                }
+            }
+        }
+    } else {
+        std::error_code ec;
+        const fs::path cwd = fs::current_path(ec);
+        if (!ec) {
+            found = find_root(cwd);
+        }
+    }
+    if (!found.has_value()) {
+        throw Error(kNotInitialized);
+    }
+    return *found;
+}
+
+Config load_config(const Root& root) {
+    return config_from_json(fsops::read_file(root.config_path()));
+}
+
+IgnoreRules load_ignore(const Root& root) {
+    return load_ignore_file(root.path / ".rewindignore");
+}
+
+int count_snapshot_files(const fs::path& root, const IgnoreRules& rules) {
+    int count = 0;
+    auto walk = [&](auto&& self, const fs::path& dir, const std::string& rel_prefix) -> void {
+        std::error_code ec;
+        fs::directory_iterator it(dir, ec);
+        if (ec) {
+            throw Error(ec.message() + " — " + dir.string());
+        }
+        const fs::directory_iterator end;
+        for (; it != end; it.increment(ec)) {
+            if (ec) {
+                throw Error(ec.message() + " — " + dir.string());
+            }
+            const fs::directory_entry& entry = *it;
+            const std::string name = entry.path().filename().string();
+            const std::string child_rel = rel_prefix.empty() ? name : rel_prefix + "/" + name;
+
+            std::error_code sec;
+            const fs::file_status status = entry.symlink_status(sec);
+            if (sec) {
+                throw Error(sec.message() + " — " + entry.path().string());
+            }
+            const bool is_dir = fs::is_directory(status);
+            if (rules.is_excluded(child_rel, is_dir)) {
+                continue;
+            }
+            if (is_dir) {
+                self(self, entry.path(), child_rel);
+            } else if (fs::is_regular_file(status) || fs::is_symlink(status)) {
+                ++count;
+            }
+        }
+    };
+    walk(walk, root, "");
+    return count;
+}
+
+void enforce_file_limit(int file_count, int max_files, bool force) {
+    if (force) {
+        return;
+    }
+    if (file_count > max_files) {
+        throw Error("파일 수 " + std::to_string(file_count) + "개가 max_files(" + std::to_string(max_files) +
+                    ")를 초과했습니다 — .rewindignore에 제외 경로를 추가하거나 --force로 강행하세요");
+    }
+}
+
+InitResult init_root(const fs::path& dir, const InitOptions& opts) {
+    std::error_code ec;
+    if (!fs::exists(dir, ec)) {
+        fs::create_directories(dir, ec);
+        if (ec) {
+            throw Error(ec.message() + " — " + dir.string());
+        }
+    }
+    fs::path root_path = fs::canonical(dir, ec);
+    if (ec) {
+        throw Error(ec.message() + " — " + dir.string());
+    }
+    const Root root = make_root_canonical(root_path);
+
+    if (fs::exists(root.dot_rewind(), ec)) {
+        throw Error("이미 초기화된 폴더입니다");
+    }
+    if (!fsops::clonefile_supported(root_path)) {
+        throw Error("이 파일시스템은 APFS(CoW clone)가 필요합니다");
+    }
+
+    bool created_dot_rewind = false;
+    bool created_ignore = false;
+    const fs::path ignore_path = root.path / ".rewindignore";
+    try {
+        if (::mkdir(root.dot_rewind().c_str(), 0700) != 0) {
+            throw_errno(root.dot_rewind(), errno);
+        }
+        created_dot_rewind = true;
+        if (::chmod(root.dot_rewind().c_str(), 0700) != 0) {
+            throw_errno(root.dot_rewind(), errno);
+        }
+        for (const fs::path& d : {root.snapshots_dir(), root.tmp_dir()}) {
+            if (::mkdir(d.c_str(), 0700) != 0) {
+                throw_errno(d, errno);
+            }
+        }
+        const int lock_fd = ::open(root.lock_path().c_str(), O_RDWR | O_CREAT, 0600);
+        if (lock_fd < 0) {
+            throw_errno(root.lock_path(), errno);
+        }
+        ::close(lock_fd);
+
+        fsops::atomic_write_file(root.config_path(), config_to_json(Config{}));
+
+        const bool ignore_existed = fs::exists(ignore_path, ec);
+        if (ec) {
+            throw Error(ec.message() + " — " + ignore_path.string());
+        }
+        if (!ignore_existed) {
+            fsops::atomic_write_file(ignore_path, default_rewindignore_text());
+            created_ignore = true;
+        }
+
+        const Config config = load_config(root);
+        const IgnoreRules rules = load_ignore(root);
+        const int count = count_snapshot_files(root.path, rules);
+        enforce_file_limit(count, config.max_files, opts.force);
+
+        const CreatedSnapshot created =
+            create_snapshot(root, CreateOptions{.kind = SnapshotKind::Init, .file_count = count});
+
+        if (!opts.no_gitignore && fs::is_directory(root.path / ".git")) {
+            ensure_gitignore(root.path / ".gitignore");
+        }
+
+        InitResult result;
+        result.snapshot_id = created.id;
+        result.file_count = count;
+        result.excluded = rules.patterns();
+        return result;
+    } catch (...) {
+        if (created_dot_rewind) {
+            fsops::remove_tree_quiet(root.dot_rewind());
+        }
+        if (created_ignore) {
+            std::error_code rec;
+            fs::remove(ignore_path, rec);
+        }
+        throw;
+    }
+}
+
+std::optional<Meta> read_meta(const fs::path& snapshot_dir) {
+    if (snapshot_dir.filename().empty()) {
+        return std::nullopt;
+    }
+    try {
+        const std::string text = fsops::read_file(snapshot_dir / "meta.json");
+        Meta meta = meta_from_json(text);
+        if (meta.id != snapshot_dir.filename().string()) {
+            return std::nullopt;
+        }
+        return meta;
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+std::vector<Meta> list_snapshots_locked(const Root& root) {
+    std::vector<Meta> out;
+    std::error_code ec;
+    fs::directory_iterator it(root.snapshots_dir(), ec);
+    if (ec) {
+        return out;
+    }
+    const fs::directory_iterator end;
+    for (; it != end; it.increment(ec)) {
+        if (ec) {
+            break;
+        }
+        const fs::directory_entry& entry = *it;
+        std::error_code sec;
+        if (!entry.is_directory(sec) || sec) {
+            continue;
+        }
+        if (auto meta = read_meta(entry.path())) {
+            out.push_back(std::move(*meta));
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const Meta& a, const Meta& b) { return a.id > b.id; });
+    return out;
+}
+
+std::vector<Meta> list_snapshots(const Root& root) {
+    const Lock lock(root, false);
+    return list_snapshots_locked(root);
+}
+
+std::optional<Meta> find_snapshot_unlocked(const Root& root, const std::string& id_or_pin) {
+    if (parse_snapshot_id(id_or_pin).has_value()) {
+        if (auto meta = read_meta(root.snapshot_dir(id_or_pin))) {
+            return meta;
+        }
+    }
+    for (const Meta& meta : list_snapshots_locked(root)) {
+        if (meta.pin.has_value() && *meta.pin == id_or_pin) {
+            return meta;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<Meta> find_snapshot(const Root& root, const std::string& id_or_pin) {
+    const Lock lock(root, false);
+    return find_snapshot_unlocked(root, id_or_pin);
+}
+
+std::string resolve_snapshot_arg(const Root& root, const std::string& id_or_pin) {
+    const Lock lock(root, false);
+    if (auto meta = find_snapshot_unlocked(root, id_or_pin)) {
+        return meta->id;
+    }
+    throw Error("스냅샷을 찾을 수 없습니다: " + id_or_pin);
+}
+
+std::string latest_id_locked(const Root& root) {
+    const std::vector<Meta> snaps = list_snapshots_locked(root);
+    if (snaps.empty()) {
+        throw Error("스냅샷이 없습니다");
+    }
+    return snaps.front().id;
+}
+
+std::string latest_id(const Root& root) {
+    const Lock lock(root, false);
+    return latest_id_locked(root);
+}
+
+void update_meta_locked(const Root& root, const Meta& meta) {
+    if (!parse_snapshot_id(meta.id).has_value()) {
+        throw Error("잘못된 스냅샷 id: " + meta.id);
+    }
+    fsops::atomic_write_file(root.snapshot_dir(meta.id) / "meta.json", meta_to_json(meta));
+}
+
+void update_meta(const Root& root, const Meta& meta) {
+    const Lock lock(root, true);
+    update_meta_locked(root, meta);
+}
+
+CreatedSnapshot create_snapshot_locked(const Root& root, const CreateOptions& opts) {
+    const Config config = load_config(root);
+    (void)config;  // Task 6의 auto_gc 훅에서 사용한다
+    const IgnoreRules rules = load_ignore(root);
+
+    const auto now_tp = std::chrono::system_clock::now();
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now_tp.time_since_epoch());
+    int64_t now_unix = static_cast<int64_t>(now_ms.count() / 1000);
+    int millis = static_cast<int>(now_ms.count() % 1000);
+    if (millis < 0) {
+        millis += 1000;
+        now_unix -= 1;
+    }
+
+    const std::vector<Meta> existing = list_snapshots_locked(root);
+    std::optional<std::string> latest;
+    if (!existing.empty()) {
+        latest = existing.front().id;
+    }
+    std::mt19937_64 rng(std::random_device{}());
+    const std::string id = generate_snapshot_id(now_unix, latest, rng);
+
+    const SnapshotKind kind = opts.pin.has_value() ? SnapshotKind::Pin : opts.kind;
+    std::optional<Meta> previous_pin_owner;
+    if (opts.pin.has_value()) {
+        if (!is_valid_pin_name(*opts.pin)) {
+            throw Error("핀 이름은 [A-Za-z0-9][A-Za-z0-9._-]{0,63} 형식이어야 합니다");
+        }
+        for (const Meta& meta : existing) {
+            if (meta.pin.has_value() && *meta.pin == *opts.pin) {
+                if (!opts.pin_force) {
+                    throw Error("핀 이름이 이미 있습니다 — --force로 옮기거나 다른 이름을 쓰세요");
+                }
+                previous_pin_owner = meta;
+                break;
+            }
+        }
+    }
+
+    const fs::path tmp_entry = root.tmp_dir() / id;
+    try {
+        std::error_code ec;
+        fs::create_directory(tmp_entry, ec);
+        if (ec) {
+            throw Error(ec.message() + " — " + tmp_entry.string());
+        }
+        if (::chmod(tmp_entry.c_str(), 0700) != 0) {
+            throw_errno(tmp_entry, errno);
+        }
+
+        fsops::CloneStats stats;
+        fsops::clone_root_contents(root.path, tmp_entry / "tree", rules, &stats);
+        if (stats.skipped_special > 0) {
+            std::cerr << "rewind: 특수 파일 " << stats.skipped_special << "개를 스냅샷에서 제외했습니다\n";
+        }
+
+        Meta meta;
+        meta.schema = 1;
+        meta.id = id;
+        meta.created_at = format_iso8601_ms(now_unix, millis);
+        meta.kind = kind;
+        meta.message = opts.message;
+        meta.pin = opts.pin;
+        meta.excluded = rules.patterns();
+        meta.file_count = opts.file_count;
+        meta.command = opts.command;
+        fsops::atomic_write_file(tmp_entry / "meta.json", meta_to_json(meta));
+
+        fsops::rename_path(tmp_entry, root.snapshot_dir(id));
+    } catch (...) {
+        fsops::remove_tree_quiet(tmp_entry);
+        throw;
+    }
+
+    if (previous_pin_owner.has_value()) {
+        Meta old = *previous_pin_owner;
+        old.pin = std::nullopt;
+        update_meta_locked(root, old);
+    }
+    return CreatedSnapshot{id, opts.message};
+}
+
+CreatedSnapshot create_snapshot(const Root& root, const CreateOptions& opts) {
+    CreatedSnapshot created;
+    {
+        const Lock lock(root, true);
+        created = create_snapshot_locked(root, opts);
+    }
+    // auto_gc 훅 지점: Task 6에서 여기서 lock 해제 후 run_gc(root, {})를 시도한다.
+    return created;
+}
+
+}  // namespace rewindfs::store

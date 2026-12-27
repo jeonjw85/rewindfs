@@ -1,0 +1,111 @@
+#include <doctest/doctest.h>
+#include <rewind/store.hpp>
+#include <rewind/ignore.hpp>
+#include <rewind/fsops.hpp>
+#include "helpers.hpp"
+#include <fcntl.h>
+#include <fstream>
+#include <signal.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+using namespace rewindfs; using namespace rewindfs::store; namespace fs = std::filesystem;
+
+static Root make_root(const TempDir& t, const std::vector<std::pair<std::string,std::string>>& files = {{"a.txt","a"}}) {
+    for (auto& [p, c] : files) { fs::create_directories((t.path / p).parent_path()); std::ofstream(t.path / p) << c; }
+    init_root(t.path, {});                 // 실패하면 테스트 실패
+    return *find_root(t.path);
+}
+
+TEST_CASE("init creates layout, config, ignore, init snapshot, gitignore") {
+    TempDir t; fs::create_directories(t.path / ".git");
+    { std::ofstream(t.path / "a.txt") << "a"; std::ofstream(t.path / "node_modules.txt") << "x"; }
+    fs::create_directories(t.path / "node_modules"); { std::ofstream(t.path / "node_modules" / "x.js") << "x"; }
+    { std::ofstream(t.path / ".gitignore") << "foo\n"; }
+    auto res = init_root(t.path, {});
+    Root r = *find_root(t.path);
+    CHECK(res.file_count == 4);                        // a.txt + node_modules.txt + .gitignore + .rewindignore (node_modules/ 제외)
+    CHECK(res.excluded == IgnoreRules::parse(default_rewindignore_text()).patterns());
+    CHECK((fs::status(r.dot_rewind()).permissions() & fs::perms(0777)) == fs::perms(0700));
+    auto cfg = load_config(r);
+    CHECK(cfg.max_files == 200000);
+    CHECK(fs::exists(r.path / ".rewindignore"));
+    auto snaps = list_snapshots(r);
+    REQUIRE(snaps.size() == 1); CHECK(snaps[0].kind == SnapshotKind::Init);
+    CHECK(snaps[0].file_count == 4); CHECK(snaps[0].id == res.snapshot_id);
+    CHECK_FALSE(fs::exists(r.snapshot_tree_dir(res.snapshot_id) / "node_modules"));
+    CHECK(fsops::read_file(r.path / ".gitignore") == "foo\n.rewind/\n");
+    CHECK_THROWS_WITH_AS(init_root(t.path, {}), doctest::Contains("이미 초기화된 폴더입니다"), Error);
+    TempDir t2; { std::ofstream(t2.path / "a.txt") << "a"; }
+    init_root(t2.path, InitOptions{.force=false, .no_gitignore=true});
+    CHECK_FALSE(fs::exists(t2.path / ".gitignore"));
+}
+
+TEST_CASE("root discovery canonicalizes symlinked paths") {
+    TempDir t; fs::create_directories(t.path / "real" / "sub");
+    fs::create_symlink("real", t.path / "alias");
+    std::ofstream(t.path / "real" / "a.txt") << "a";
+    auto res = init_root(t.path / "alias" / ".", {});
+    Root r = *find_root(t.path / "alias" / "sub");
+    CHECK(r.path == fs::canonical(t.path / "real"));
+    CHECK_FALSE(res.snapshot_id.empty());
+    CHECK(res.snapshot_id == list_snapshots(r)[0].id);
+    CHECK_THROWS_WITH_AS(resolve_root(fs::path("/nonexistent-xyz")), doctest::Contains(".rewind를 찾을 수 없습니다"), Error);
+}
+
+TEST_CASE("file limit helper and failing snapshot leaves nothing behind") {
+    enforce_file_limit(5, 5, false);                       // 경계 허용
+    enforce_file_limit(6, 5, true);
+    CHECK_THROWS_WITH_AS(enforce_file_limit(6, 5, false), doctest::Contains("max_files"), Error);
+    TempDir t;
+    Root r = make_root(t, {{"a.txt","a"}, {"secret/skip/x.txt","x"}});
+    { std::ofstream f(r.path / ".rewindignore"); f << "secret/skip/\n"; }
+    chmod((r.path / "secret").c_str(), 0000);
+    auto before = list_snapshots(r).size();
+    CHECK_THROWS_AS(create_snapshot(r, CreateOptions{.kind = SnapshotKind::Manual, .message = "m"}), Error);
+    CHECK(list_snapshots(r).size() == before);
+    CHECK(fs::is_empty(r.tmp_dir()));                      // 잔여물 없음
+    chmod((r.path / "secret").c_str(), 0755);
+}
+
+TEST_CASE("snapshots, pins, list ordering, meta update") {
+    TempDir t;
+    Root r = make_root(t);
+    { std::ofstream(r.path / "a.txt") << "changed"; }
+    auto s2 = create_snapshot(r, CreateOptions{.kind = SnapshotKind::Pin, .message = "pin it", .pin = "p1"});
+    CHECK(list_snapshots(r)[0].id == s2.id);
+    CHECK(list_snapshots(r)[0].pin == "p1");
+    CHECK(find_snapshot(r, "p1")->id == s2.id);
+    CHECK(resolve_snapshot_arg(r, "p1") == s2.id);
+    CHECK(latest_id(r) == s2.id);
+    CHECK_THROWS_WITH_AS(create_snapshot(r, {.kind = SnapshotKind::Pin, .message = "dup", .pin = "p1"}),
+                         doctest::Contains("핀 이름이 이미 있습니다"), Error);
+    auto s3 = create_snapshot(r, {.kind = SnapshotKind::Pin, .message = "moved", .pin = "p1", .pin_force = true});
+    CHECK(find_snapshot(r, "p1")->id == s3.id);
+    CHECK_FALSE(read_meta(r.snapshot_dir(s2.id))->pin.has_value());
+    CHECK_THROWS_AS(create_snapshot(r, {.kind = SnapshotKind::Pin, .message = "bad", .pin = "a b"}), Error);
+    CHECK(fsops::read_file(r.snapshot_tree_dir(s3.id) / "a.txt") == "changed");
+    // 깨진 스냅샷 디렉터리는 목록에서 무시
+    fs::create_directories(r.snapshots_dir() / "garbage"); { std::ofstream(r.snapshots_dir() / "garbage" / "junk") << "x"; }
+    CHECK(list_snapshots(r).size() == 3);
+    auto m = *find_snapshot(r, s3.id); m.message = "edited"; update_meta(r, m);
+    CHECK(find_snapshot(r, s3.id)->message == "edited");
+    CHECK_THROWS_WITH_AS(resolve_snapshot_arg(r, "missing"), doctest::Contains("스냅샷을 찾을 수 없습니다"), Error);
+}
+
+TEST_CASE("lock contention fails after timeout") {
+    TempDir t; Root r = make_root(t);
+    int pfd[2]; REQUIRE(pipe(pfd) == 0);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int fd = open(r.lock_path().c_str(), O_RDWR | O_CREAT, 0600);
+        if (flock(fd, LOCK_EX | LOCK_NB) != 0) _exit(3);
+        if (write(pfd[1], "x", 1) != 1) _exit(4);
+        pause(); _exit(0);
+    }
+    close(pfd[1]); char c; REQUIRE(read(pfd[0], &c, 1) == 1);
+    CHECK_THROWS_WITH_AS(Lock(r, true, 200), doctest::Contains("다른 rewind 작업이 진행 중입니다 (lock: "), Error);
+    kill(pid, SIGKILL); waitpid(pid, nullptr, 0); close(pfd[0]);
+    { Lock ok(r, true, 200); }
+}
