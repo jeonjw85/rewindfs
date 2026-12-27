@@ -703,6 +703,133 @@ void ensure_dir(const fs::path& dir) {
     }
 }
 
+struct PendingMode {
+    fs::path path;
+    fs::perms mode;
+};
+
+void set_dir_mode(const fs::path& dir, fs::perms mode) {
+    std::error_code ec;
+    fs::permissions(dir, mode, fs::perm_options::replace, ec);
+    if (ec) {
+        throw Error(ec.message() + " — " + dir.string());
+    }
+}
+
+// Creates missing stage parent directories for an excluded live entry (mirroring
+// the corresponding live directories' permissions). A file or symlink in a stage
+// parent position is a pre-swap conflict. Stage parents are made owner-writable
+// for the duration of the overlay; their final mode is recorded in pending_modes
+// and restored by the caller (also when staging fails).
+void prepare_stage_parents(const fs::path& root_path, const fs::path& stage_dir, const std::string& rel_parent,
+                           const std::string& entry_rel, std::vector<PendingMode>& pending_modes) {
+    if (rel_parent.empty()) {
+        return;
+    }
+    fs::path stage_cur = stage_dir;
+    fs::path live_cur = root_path;
+    size_t start = 0;
+    while (start <= rel_parent.size()) {
+        size_t slash = rel_parent.find('/', start);
+        if (slash == std::string::npos) {
+            slash = rel_parent.size();
+        }
+        const std::string comp = rel_parent.substr(start, slash - start);
+        stage_cur /= comp;
+        live_cur /= comp;
+
+        std::error_code ec;
+        const fs::file_status stage_st = fs::symlink_status(stage_cur, ec);
+        const fs::perms owner_rwx = fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec;
+        if (fs::exists(stage_st)) {
+            if (!fs::is_directory(stage_st)) {  // symlink_status: a symlink is not a directory
+                throw Error("제외 경로를 보존할 수 없습니다 — 경로 충돌: " + entry_rel);
+            }
+            const fs::perms mode = static_cast<fs::perms>(static_cast<unsigned>(stage_st.permissions()) & 07777u);
+            if ((mode & owner_rwx) != owner_rwx) {
+                set_dir_mode(stage_cur, mode | owner_rwx);
+                pending_modes.push_back(PendingMode{stage_cur, mode});
+            }
+        } else {
+            if (ec && ec != std::errc::no_such_file_or_directory) {
+                throw Error(ec.message() + " — " + stage_cur.string());
+            }
+            std::error_code live_ec;
+            const fs::file_status live_st = fs::symlink_status(live_cur, live_ec);
+            if (live_ec || !fs::is_directory(live_st)) {
+                throw Error("제외 경로를 보존할 수 없습니다 — 경로 충돌: " + entry_rel);
+            }
+            const fs::perms live_mode =
+                static_cast<fs::perms>(static_cast<unsigned>(live_st.permissions()) & 07777u);
+            std::error_code mk_ec;
+            fs::create_directory(stage_cur, mk_ec);
+            if (mk_ec) {
+                throw Error(mk_ec.message() + " — " + stage_cur.string());
+            }
+            set_dir_mode(stage_cur, live_mode | owner_rwx);
+            pending_modes.push_back(PendingMode{stage_cur, live_mode});
+        }
+        if (slash == rel_parent.size()) {
+            break;
+        }
+        start = slash + 1;
+    }
+}
+
+// Overlays live entries matched by union_rules (current ignore ∪ snapshot
+// excluded) into the filtered stage tree at the same relative path. Excluded
+// directories are cloned whole; non-excluded real directories are descended into
+// so nested excluded paths inside them survive the top-level swap.
+void overlay_excluded_into_stage(const fs::path& root_path, const fs::path& stage_dir, const IgnoreRules& rules) {
+    struct ModeRestorer {
+        std::vector<PendingMode> pending;
+        ~ModeRestorer() {
+            for (auto it = pending.rbegin(); it != pending.rend(); ++it) {
+                std::error_code ec;
+                fs::permissions(it->path, it->mode, fs::perm_options::replace, ec);
+            }
+        }
+    } modes;
+
+    auto walk = [&](auto&& self, const fs::path& live_dir, const std::string& rel_prefix) -> void {
+        std::error_code ec;
+        fs::directory_iterator it(live_dir, ec);
+        if (ec) {
+            throw Error(ec.message() + " — " + live_dir.string());
+        }
+        const fs::directory_iterator end;
+        for (; it != end; it.increment(ec)) {
+            if (ec) {
+                throw Error(ec.message() + " — " + live_dir.string());
+            }
+            const fs::path entry_path = it->path();
+            const std::string name = entry_path.filename().string();
+            if (rel_prefix.empty() && name == ".rewind") {
+                continue;  // store directory itself; never overlay or descend into it
+            }
+            const std::string child_rel = rel_prefix.empty() ? name : rel_prefix + "/" + name;
+            std::error_code sec;
+            const fs::file_status st = fs::symlink_status(entry_path, sec);
+            if (sec) {
+                throw Error(sec.message() + " — " + entry_path.string());
+            }
+            const bool is_dir = fs::is_directory(st);
+            if (rules.is_excluded(child_rel, is_dir)) {
+                prepare_stage_parents(root_path, stage_dir, fs::path(child_rel).parent_path().generic_string(),
+                                      child_rel, modes.pending);
+                const fs::path stage_entry = stage_dir / child_rel;
+                if (entry_exists(stage_entry)) {
+                    throw Error("제외 경로를 보존할 수 없습니다 — 경로 충돌: " + child_rel);
+                }
+                fsops::clone_entry(entry_path, stage_entry);
+            } else if (is_dir) {
+                self(self, entry_path, child_rel);
+            }
+        }
+    };
+    walk(walk, root_path, "");
+}
+
 RestoreResult restore_snapshot_locked(const Root& root, const RestoreOptions& opts) {
     const std::optional<Meta> target = find_snapshot_unlocked(root, opts.snapshot_id);
     if (!target.has_value()) {
@@ -717,7 +844,9 @@ RestoreResult restore_snapshot_locked(const Root& root, const RestoreOptions& op
     fs::path dest;
     if (opts.path.has_value()) {
         rel = fsops::normalize_rel_path(*opts.path);
-        if (fsops::has_symlink_component(root.path, *rel)) {
+        // Reject symlink ancestors on both the live side and inside the snapshot
+        // tree; a symlink as the final component restores the link itself.
+        if (fsops::has_symlink_component(root.path, *rel) || fsops::has_symlink_component(target_tree, *rel)) {
             throw Error("심링크를 통과하는 경로는 복원할 수 없습니다: " + *rel);
         }
         src = target_tree / *rel;
@@ -797,6 +926,8 @@ RestoreResult restore_snapshot_locked(const Root& root, const RestoreOptions& op
 
         fsops::CloneStats stats;
         fsops::clone_root_contents(target_tree, stage_dir, union_rules, &stats);
+        // Preserve excluded live paths (nested ones included) through the stage.
+        overlay_excluded_into_stage(root.path, stage_dir, union_rules);
         fsops::test_crash_point("after_stage");
 
         std::vector<std::string> names;
