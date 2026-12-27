@@ -83,4 +83,27 @@ std::optional<Meta> read_meta(const std::filesystem::path& snapshot_dir);  // lo
 void update_meta(const Root& root, const Meta& meta);
 void update_meta_locked(const Root& root, const Meta& meta);  // 호출자가 이미 Lock(root, true)을 보유할 때 전용
 
+std::vector<std::string> select_for_deletion(const std::vector<Meta>& newest_first, const RetentionConfig& cfg,
+                                             int64_t now_unix);
+
+struct GcOptions {
+    bool dry_run = false;
+};
+
+struct GcResult {
+    size_t kept = 0;
+    std::vector<std::string> deleted;
+    size_t removed_incomplete = 0;
+    size_t removed_tmp = 0;
+};
+
+GcResult run_gc(const Root& root, const GcOptions& opts);
+
+struct ForgetResult {
+    std::string deleted_id;
+    bool was_pin = false;
+};
+
+ForgetResult forget_snapshot(const Root& root, const std::string& arg);
+
 }  // namespace rewindfs::store

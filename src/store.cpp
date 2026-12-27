@@ -13,6 +13,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -428,9 +429,154 @@ void update_meta(const Root& root, const Meta& meta) {
     update_meta_locked(root, meta);
 }
 
+std::vector<std::string> select_for_deletion(const std::vector<Meta>& newest_first, const RetentionConfig& cfg,
+                                             int64_t now_unix) {
+    constexpr int64_t kHour = 3600;
+    constexpr int64_t kDay = 86400;
+    const int64_t hourly_cutoff = now_unix - static_cast<int64_t>(cfg.keep_hourly_hours) * kHour;
+    const int64_t daily_cutoff = now_unix - static_cast<int64_t>(cfg.keep_daily_days) * kDay;
+    const bool use_hourly = cfg.keep_hourly_hours > 0;
+    const bool use_daily = cfg.keep_daily_days > 0;
+    const size_t keep_recent =
+        cfg.keep_recent > 0 ? static_cast<size_t>(cfg.keep_recent) : 0;
+
+    std::unordered_set<int64_t> seen_hours;
+    std::unordered_set<int64_t> seen_days;
+    std::vector<std::string> deleted;
+
+    for (size_t i = 0; i < newest_first.size(); ++i) {
+        const Meta& meta = newest_first[i];
+        const std::optional<SnapshotId> parsed = parse_snapshot_id(meta.id);
+        if (!parsed.has_value()) {
+            continue;  // 해석할 수 없는 id는 보수적으로 보존한다
+        }
+        const int64_t ts = parsed->unix_seconds;
+        const int64_t hour_bucket = ts / kHour;
+        const int64_t day_bucket = ts / kDay;
+        const bool in_hourly = use_hourly && ts >= hourly_cutoff;
+        const bool in_daily = use_daily && ts >= daily_cutoff;
+
+        const bool hour_seen = seen_hours.count(hour_bucket) != 0;
+        const bool day_seen = seen_days.count(day_bucket) != 0;
+        if (in_hourly) {
+            seen_hours.insert(hour_bucket);
+        }
+        if (in_daily) {
+            seen_days.insert(day_bucket);
+        }
+
+        if (meta.pin.has_value() || i < keep_recent) {
+            continue;
+        }
+        if (in_hourly) {
+            if (!hour_seen) {
+                continue;
+            }
+        } else if (in_daily) {
+            if (!day_seen) {
+                continue;
+            }
+        }
+        deleted.push_back(meta.id);
+    }
+    return deleted;
+}
+
+GcResult run_gc(const Root& root, const GcOptions& opts) {
+    const Lock lock(root, true);
+    GcResult result;
+    const Config config = load_config(root);
+    const std::vector<Meta> snaps = list_snapshots_locked(root);
+    const int64_t now_unix = std::chrono::duration_cast<std::chrono::seconds>(
+                                 std::chrono::system_clock::now().time_since_epoch())
+                                 .count();
+    result.deleted = select_for_deletion(snaps, config.retention, now_unix);
+    result.kept = snaps.size() - result.deleted.size();
+
+    if (!opts.dry_run) {
+        for (const std::string& id : result.deleted) {
+            fsops::remove_tree(root.snapshot_dir(id));
+        }
+    }
+
+    std::error_code ec;
+    std::vector<fs::path> incomplete;
+    fs::directory_iterator snap_it(root.snapshots_dir(), ec);
+    if (!ec) {
+        const fs::directory_iterator end;
+        for (; snap_it != end; snap_it.increment(ec)) {
+            if (ec) {
+                break;
+            }
+            const fs::directory_entry& entry = *snap_it;
+            std::error_code sec;
+            const fs::file_status st = entry.symlink_status(sec);
+            if (sec || !fs::is_directory(st)) {
+                continue;
+            }
+            if (!read_meta(entry.path()).has_value()) {
+                incomplete.push_back(entry.path());
+            }
+        }
+    }
+    for (const fs::path& path : incomplete) {
+        if (!opts.dry_run) {
+            fsops::remove_tree(path);
+        }
+        ++result.removed_incomplete;
+    }
+
+    std::vector<fs::path> tmp_entries;
+    ec.clear();
+    fs::directory_iterator tmp_it(root.tmp_dir(), ec);
+    if (!ec) {
+        const fs::directory_iterator end;
+        for (; tmp_it != end; tmp_it.increment(ec)) {
+            if (ec) {
+                break;
+            }
+            tmp_entries.push_back(tmp_it->path());
+        }
+    }
+    for (const fs::path& path : tmp_entries) {
+        if (!opts.dry_run) {
+            fsops::remove_tree(path);
+        }
+        ++result.removed_tmp;
+    }
+
+    return result;
+}
+
+ForgetResult forget_snapshot(const Root& root, const std::string& arg) {
+    const Lock lock(root, true);
+    std::optional<Meta> target;
+    bool was_pin = false;
+    for (const Meta& meta : list_snapshots_locked(root)) {
+        if (meta.pin.has_value() && *meta.pin == arg) {
+            target = meta;
+            was_pin = true;
+            break;
+        }
+    }
+    if (!target.has_value() && parse_snapshot_id(arg).has_value()) {
+        if (auto meta = read_meta(root.snapshot_dir(arg))) {
+            if (meta->pin.has_value()) {
+                throw Error("핀 스냅샷은 핀 이름으로만 삭제할 수 있습니다: " + *meta->pin);
+            }
+            target = meta;
+        }
+    }
+    if (!target.has_value()) {
+        throw Error("스냅샷을 찾을 수 없습니다: " + arg);
+    }
+    fsops::remove_tree(root.snapshot_dir(target->id));
+    return ForgetResult{target->id, was_pin};
+}
+
 CreatedSnapshot create_snapshot_locked(const Root& root, const CreateOptions& opts) {
     const Config config = load_config(root);
-    (void)config;  // Task 6의 auto_gc 훅에서 사용한다
+    (void)config;  // auto_gc 조건 확인은 공개 create_snapshot 래퍼에서 한다
     const IgnoreRules rules = load_ignore(root);
 
     const auto now_tp = std::chrono::system_clock::now();
@@ -516,7 +662,15 @@ CreatedSnapshot create_snapshot(const Root& root, const CreateOptions& opts) {
         const Lock lock(root, true);
         created = create_snapshot_locked(root, opts);
     }
-    // auto_gc 훅 지점: Task 6에서 여기서 lock 해제 후 run_gc(root, {})를 시도한다.
+    try {
+        const Config config = load_config(root);
+        if (config.auto_gc &&
+            list_snapshots(root).size() > static_cast<size_t>(config.retention.keep_recent)) {
+            run_gc(root, {});
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "rewind: auto_gc 실패: " << e.what() << "\n";
+    }
     return created;
 }
 
