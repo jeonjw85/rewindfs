@@ -2,8 +2,6 @@
 
 #include <rewind/fsops.hpp>
 
-#include <cerrno>
-#include <cstring>
 #include <map>
 #include <string>
 #include <system_error>
@@ -11,7 +9,6 @@
 #include <vector>
 
 #include <nlohmann/json.hpp>
-#include <sys/stat.h>
 
 namespace rewindfs::diff {
 
@@ -24,13 +21,12 @@ enum class Kind { Dir, Regular, Symlink };
 struct Node {
     Kind kind = Kind::Regular;
     uint64_t size = 0;
-    int64_t mtime_sec = 0;
-    int64_t mtime_nsec = 0;
+    fs::file_time_type mtime{};
     std::string link_target;
 };
 
-[[noreturn]] void throw_errno(const fs::path& path, int err) {
-    throw Error(std::string(std::strerror(err)) + " — " + path.string());
+[[noreturn]] void throw_ec(const fs::path& path, const std::error_code& ec) {
+    throw Error(ec.message() + " — " + path.string());
 }
 
 void collect_side(const fs::path& root, const std::string& rel_prefix, const IgnoreRules& rules,
@@ -50,11 +46,12 @@ void collect_side(const fs::path& root, const std::string& rel_prefix, const Ign
         const std::string name = entry_path.filename().string();
         const std::string child_rel = rel_prefix.empty() ? name : rel_prefix + "/" + name;
 
-        struct stat st {};
-        if (::lstat(entry_path.c_str(), &st) != 0) {
-            throw_errno(entry_path, errno);
+        std::error_code sec;
+        const fs::file_status status = it->symlink_status(sec);
+        if (sec) {
+            throw_ec(entry_path, sec);
         }
-        const bool is_dir = S_ISDIR(st.st_mode);
+        const bool is_dir = fs::is_directory(status);
         if (rules.is_excluded(child_rel, is_dir)) {
             continue;
         }
@@ -64,14 +61,22 @@ void collect_side(const fs::path& root, const std::string& rel_prefix, const Ign
             node.kind = Kind::Dir;
             out.emplace(child_rel, std::move(node));
             collect_side(root, child_rel, rules, out);
-        } else if (S_ISREG(st.st_mode)) {
+        } else if (fs::is_regular_file(status)) {
+            std::error_code fec;
+            const uint64_t size = it->file_size(fec);
+            if (fec) {
+                throw_ec(entry_path, fec);
+            }
+            const fs::file_time_type mtime = it->last_write_time(fec);
+            if (fec) {
+                throw_ec(entry_path, fec);
+            }
             Node node;
             node.kind = Kind::Regular;
-            node.size = static_cast<uint64_t>(st.st_size);
-            node.mtime_sec = static_cast<int64_t>(st.st_mtimespec.tv_sec);
-            node.mtime_nsec = static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+            node.size = size;
+            node.mtime = mtime;
             out.emplace(child_rel, std::move(node));
-        } else if (S_ISLNK(st.st_mode)) {
+        } else if (fs::is_symlink(status)) {
             std::error_code rec;
             const fs::path target = fs::read_symlink(entry_path, rec);
             if (rec) {
@@ -137,7 +142,7 @@ std::vector<Entry> diff_trees(const fs::path& a_root, const fs::path& b_root, co
             bool changed = false;
             if (na.size != nb.size) {
                 changed = true;
-            } else if (na.mtime_sec == nb.mtime_sec && na.mtime_nsec == nb.mtime_nsec) {
+            } else if (na.mtime == nb.mtime) {
                 changed = false;  // mtime과 크기가 같으면 내용도 같다고 본다(빠른 경로).
             } else {
                 const fs::path pa = a_root / rel;

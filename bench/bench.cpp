@@ -7,22 +7,18 @@
 
 #include <rewind/diff.hpp>
 #include <rewind/fsops.hpp>
+#include <rewind/platform.hpp>
 #include <rewind/store.hpp>
 #include <rewind/types.hpp>
 
-#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <exception>
-#include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
-#include <sys/statvfs.h>
-#include <unistd.h>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -36,19 +32,7 @@ using Clock = std::chrono::steady_clock;
 struct TempDir {
     fs::path path;
 
-    TempDir() {
-        const char* base = std::getenv("TMPDIR");
-        if (base == nullptr || *base == '\0') {
-            base = "/tmp";
-        }
-        std::string tmpl = (fs::path(base) / "rewind-bench-XXXXXX").string();
-        std::vector<char> buf(tmpl.begin(), tmpl.end());
-        buf.push_back('\0');
-        if (::mkdtemp(buf.data()) == nullptr) {
-            throw Error(std::string("mkdtemp failed: ") + std::strerror(errno));
-        }
-        path = buf.data();
-    }
+    TempDir() : path(rewindfs::platform::make_temp_dir("rewind-bench-")) {}
 
     ~TempDir() {
         if (!path.empty()) {
@@ -65,11 +49,7 @@ double ms_since(Clock::time_point t0) {
 }
 
 uint64_t free_kib(const fs::path& p) {
-    struct statvfs st {};
-    if (::statvfs(p.c_str(), &st) != 0) {
-        throw Error(std::string("statvfs failed: ") + std::strerror(errno) + " — " + p.string());
-    }
-    return static_cast<uint64_t>(st.f_bavail) * static_cast<uint64_t>(st.f_frsize) / 1024;
+    return rewindfs::platform::free_bytes(p) / 1024;
 }
 
 // Space cost in KiB: positive when the operation consumed free space.
@@ -107,19 +87,15 @@ uint64_t file_seed(int d, int f) {
            (static_cast<uint64_t>(d) * 1000003ULL + static_cast<uint64_t>(f) + 1ULL) * 0xBF58476D1CE4E5B9ULL;
 }
 
-void write_all(int fd, const char* data, size_t len, const fs::path& path) {
-    while (len > 0) {
-        const ssize_t n = ::write(fd, data, len);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            const std::string msg = std::string(std::strerror(errno)) + " — " + path.string();
-            ::close(fd);
-            throw Error(msg);
-        }
-        data += n;
-        len -= static_cast<size_t>(n);
+void write_all(const fs::path& path, const char* data, size_t len) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        throw Error("파일을 만들 수 없습니다 — " + path.string());
+    }
+    out.write(data, static_cast<std::streamsize>(len));
+    out.close();
+    if (!out) {
+        throw Error("파일을 쓸 수 없습니다 — " + path.string());
     }
 }
 
@@ -142,37 +118,16 @@ void gen_tree(const fs::path& dir, int ndirs, int nfiles, size_t fsize) {
         for (int f = 0; f < nfiles; ++f) {
             fill_deterministic(buf, file_seed(d, f));
             const fs::path path = tree_file(dir, d, f);
-            // File permissions are fixed so snapshots stay readable regardless of umask.
-            const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            if (fd < 0) {
-                throw Error(std::string(std::strerror(errno)) + " — " + path.string());
-            }
-            write_all(fd, buf.data(), fsize, path);
-            if (::close(fd) != 0) {
-                throw Error(std::string(std::strerror(errno)) + " — " + path.string());
-            }
+            write_all(path, buf.data(), fsize);
         }
     }
 }
 
-// Overwrite one file in place with different deterministic bytes. fsync makes the
-// new block allocation observable to statvfs before the delta is measured.
+// Overwrite one file in place with different deterministic bytes.
 void overwrite_file(const fs::path& path, size_t fsize, uint64_t seed) {
     std::vector<char> buf(fsize);
     fill_deterministic(buf, seed);
-    const int fd = ::open(path.c_str(), O_WRONLY | O_TRUNC);
-    if (fd < 0) {
-        throw Error(std::string(std::strerror(errno)) + " — " + path.string());
-    }
-    write_all(fd, buf.data(), fsize, path);
-    if (::fsync(fd) != 0) {
-        const std::string msg = std::string(std::strerror(errno)) + " — " + path.string();
-        ::close(fd);
-        throw Error(msg);
-    }
-    if (::close(fd) != 0) {
-        throw Error(std::string(std::strerror(errno)) + " — " + path.string());
-    }
+    write_all(path, buf.data(), fsize);
 }
 
 struct Scenario {

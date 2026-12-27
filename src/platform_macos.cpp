@@ -6,15 +6,20 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include <fcntl.h>
 #include <sys/clonefile.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -209,11 +214,80 @@ void create_directory(const fs::path& path, unsigned mode) {
     }
 }
 
-void create_symlink(const fs::path& target, const fs::path& link) {
+void create_symlink(const fs::path& target, const fs::path& link, bool /*target_is_dir*/) {
     if (::symlink(target.c_str(), link.c_str()) != 0) {
         throw_errno(link);
     }
 }
+
+void set_mode(const fs::path& path, unsigned mode) {
+    if (::chmod(path.c_str(), static_cast<mode_t>(mode)) != 0) {
+        throw_errno(path);
+    }
+}
+
+unsigned long long free_bytes(const fs::path& path) {
+    struct statvfs st {};
+    if (::statvfs(path.c_str(), &st) != 0) {
+        throw_errno(path);
+    }
+    return static_cast<unsigned long long>(st.f_bavail) * static_cast<unsigned long long>(st.f_frsize);
+}
+
+fs::path make_temp_dir(const std::string& prefix) {
+    const char* base = std::getenv("TMPDIR");
+    if (base == nullptr || *base == '\0') {
+        base = "/tmp";
+    }
+    std::string tmpl = (fs::path(base) / (prefix + "XXXXXX")).string();
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    if (::mkdtemp(buf.data()) == nullptr) {
+        throw_errno(fs::path(base), errno);
+    }
+    return fs::path(buf.data());
+}
+
+struct FileLock::Impl {
+    int fd = -1;
+    ~Impl() {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    }
+};
+
+FileLock::FileLock(const fs::path& path, bool exclusive, int timeout_ms) {
+    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT, 0600);
+    if (fd < 0) {
+        throw_errno(path, errno);
+    }
+    const int op = (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB;
+    const auto timeout = std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 0);
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (true) {
+        if (::flock(fd, op) == 0) {
+            impl_ = std::make_unique<Impl>();
+            impl_->fd = fd;
+            return;
+        }
+        const int err = errno;
+        if (err == EINTR) {
+            continue;
+        }
+        if (err != EWOULDBLOCK && err != EAGAIN) {
+            ::close(fd);
+            throw_errno(path, err);
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            ::close(fd);
+            throw Error("다른 rewind 작업이 진행 중입니다 (lock: " + path.string() + ")");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+
+FileLock::~FileLock() = default;
 
 void make_writable(const fs::path& path) {
     struct stat st {};

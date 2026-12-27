@@ -20,11 +20,6 @@
 #include <utility>
 #include <vector>
 
-#include <fcntl.h>
-#include <sys/file.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 namespace rewindfs::store {
 
 namespace {
@@ -37,10 +32,6 @@ Root make_root_canonical(const fs::path& p) {
     Root r;
     r.path = p;
     return r;
-}
-
-[[noreturn]] void throw_errno(const fs::path& path, int err) {
-    throw Error(std::string(std::strerror(err)) + " — " + path.string());
 }
 
 bool has_gitignore_line(const std::string& content, const std::string& line) {
@@ -92,42 +83,10 @@ void ensure_gitignore(const fs::path& path) {
 
 }  // namespace
 
-Lock::Lock(const Root& root, bool exclusive, int timeout_ms) {
-    const fs::path lock_path = root.lock_path();
-    fd_ = ::open(lock_path.c_str(), O_RDWR | O_CREAT, 0600);
-    if (fd_ < 0) {
-        throw_errno(lock_path, errno);
-    }
-    const int op = (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB;
-    const auto timeout = std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 0);
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (true) {
-        if (::flock(fd_, op) == 0) {
-            return;
-        }
-        const int err = errno;
-        if (err == EINTR) {
-            continue;
-        }
-        if (err != EWOULDBLOCK && err != EAGAIN) {
-            ::close(fd_);
-            fd_ = -1;
-            throw_errno(lock_path, err);
-        }
-        if (std::chrono::steady_clock::now() >= deadline) {
-            ::close(fd_);
-            fd_ = -1;
-            throw Error("다른 rewind 작업이 진행 중입니다 (lock: " + lock_path.string() + ")");
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-}
+Lock::Lock(const Root& root, bool exclusive, int timeout_ms)
+    : lock_(std::make_unique<platform::FileLock>(root.lock_path(), exclusive, timeout_ms)) {}
 
-Lock::~Lock() {
-    if (fd_ >= 0) {
-        ::close(fd_);
-    }
-}
+Lock::~Lock() = default;
 
 std::optional<Root> find_root(const fs::path& start) {
     std::error_code ec;
@@ -276,23 +235,13 @@ InitResult init_root(const fs::path& dir, const InitOptions& opts) {
     bool created_ignore = false;
     const fs::path ignore_path = root.path / ".rewindignore";
     try {
-        if (::mkdir(root.dot_rewind().c_str(), 0700) != 0) {
-            throw_errno(root.dot_rewind(), errno);
-        }
+        platform::create_directory(root.dot_rewind(), 0700);
         created_dot_rewind = true;
-        if (::chmod(root.dot_rewind().c_str(), 0700) != 0) {
-            throw_errno(root.dot_rewind(), errno);
-        }
+        platform::set_mode(root.dot_rewind(), 0700);
         for (const fs::path& d : {root.snapshots_dir(), root.tmp_dir()}) {
-            if (::mkdir(d.c_str(), 0700) != 0) {
-                throw_errno(d, errno);
-            }
+            platform::create_directory(d, 0700);
         }
-        const int lock_fd = ::open(root.lock_path().c_str(), O_RDWR | O_CREAT, 0600);
-        if (lock_fd < 0) {
-            throw_errno(root.lock_path(), errno);
-        }
-        ::close(lock_fd);
+        fsops::atomic_write_file(root.lock_path(), "", 0600);
 
         fsops::atomic_write_file(root.config_path(), config_to_json(Config{}));
 
@@ -623,9 +572,7 @@ CreatedSnapshot create_snapshot_locked(const Root& root, const CreateOptions& op
         if (ec) {
             throw Error(ec.message() + " — " + tmp_entry.string());
         }
-        if (::chmod(tmp_entry.c_str(), 0700) != 0) {
-            throw_errno(tmp_entry, errno);
-        }
+        platform::set_mode(tmp_entry, 0700);
 
         fsops::CloneStats stats;
         fsops::clone_root_contents(root.path, tmp_entry / "tree", rules, &stats);
@@ -686,12 +633,16 @@ bool entry_exists(const fs::path& p) {
 }
 
 std::string unique_tmp_tag() {
+    static const uint64_t proc_tag = [] {
+        std::random_device rd;
+        return (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    }();
     static std::atomic<uint64_t> seq{0};
     const uint64_t n = seq.fetch_add(1, std::memory_order_relaxed);
     std::random_device rd;
     const uint64_t r = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
-    char buf[64];
-    std::snprintf(buf, sizeof buf, "%ld-%llu-%016llx", static_cast<long>(::getpid()),
+    char buf[80];
+    std::snprintf(buf, sizeof buf, "%016llx-%llu-%016llx", static_cast<unsigned long long>(proc_tag),
                   static_cast<unsigned long long>(n), static_cast<unsigned long long>(r));
     return std::string(buf);
 }

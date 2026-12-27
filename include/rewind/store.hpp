@@ -1,12 +1,17 @@
 #pragma once
 
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include <rewind/ignore.hpp>
 #include <rewind/types.hpp>
+
+namespace rewindfs::platform {
+class FileLock;
+}
 
 namespace rewindfs::store {
 
@@ -22,7 +27,8 @@ struct Root {
     std::filesystem::path snapshot_tree_dir(const std::string& id) const { return snapshot_dir(id) / "tree"; }
 };
 
-// flock(LOCK_EX|LOCK_SH, LOCK_NB) with 50ms retry up to timeout_ms.
+// Advisory inter-process lock (flock on POSIX, LockFileEx on Windows) with
+// 50ms retry up to timeout_ms.
 class Lock {
 public:
     Lock(const Root& root, bool exclusive, int timeout_ms = 2000);
@@ -31,7 +37,7 @@ public:
     Lock& operator=(const Lock&) = delete;
 
 private:
-    int fd_ = -1;
+    std::unique_ptr<platform::FileLock> lock_;
 };
 
 std::optional<Root> find_root(const std::filesystem::path& start);
