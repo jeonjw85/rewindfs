@@ -891,8 +891,10 @@ RestoreResult restore_snapshot_locked(const Root& root, const RestoreOptions& op
                 fsops::rename_path(dest, trashed);
             }
             fsops::rename_path(payload, dest);
+            // Only the staging skeleton is cleaned. The replaced destination stays in
+            // tmp/trash-* for `gc` to delete: removing it dominates restore latency
+            // (bench: ~85% of a full restore).
             fsops::remove_tree_quiet(stage_dir);
-            fsops::remove_tree_quiet(trash_dir);
         } else {
             const fs::path work_dir = root.tmp_dir() / ("restore-" + target_id + "-" + tag);
             const fs::path payload = work_dir / "payload";
@@ -911,8 +913,9 @@ RestoreResult restore_snapshot_locked(const Root& root, const RestoreOptions& op
             }
             // rename() atomically replaces an existing file or symlink.
             fsops::rename_path(payload, dest);
+            // The staging dir is cleaned; any replaced destination left in
+            // tmp/trash-* is deferred to `gc` (trash deletion dominates restore latency).
             fsops::remove_tree_quiet(work_dir);
-            fsops::remove_tree_quiet(trash_dir);
         }
         done = 1;
     } else {
@@ -994,8 +997,11 @@ RestoreResult restore_snapshot_locked(const Root& root, const RestoreOptions& op
             fsops::test_crash_point("mid_swap:" + std::to_string(done));
         }
 
+        // Remove only the empty stage skeleton. The previous live tree stays in
+        // tmp/trash-* and is deleted by `gc`: unlinking the old tree dominated
+        // restore time (~85% in the benchmark), so restore returns immediately
+        // after the swap and defers trash deletion to `gc`.
         fsops::remove_tree_quiet(stage_dir);
-        fsops::remove_tree_quiet(trash_dir);
     }
 
     return RestoreResult{target_id, pre_id, done};

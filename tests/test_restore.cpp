@@ -145,3 +145,21 @@ TEST_CASE("restore overlay conflict aborts before swap and leaves live untouched
     CHECK(fsops::read_file(r.path / "packages" / "x" / "node_modules" / "y.js") == "keep");
     CHECK(fsops::read_file(r.path / "a.txt") == "a1");  // 스왑 전 중단: live 무변경
 }
+
+TEST_CASE("restore defers trash deletion to gc") {
+    TempDir t; Root r = seeded(t);
+    auto snap = latest_id(r);
+    { std::ofstream(r.path / "a.txt") << "changed"; }
+    restore_snapshot(r, {.snapshot_id = snap});
+    CHECK(fsops::read_file(r.path / "a.txt") == "orig");
+    REQUIRE_FALSE(fs::is_empty(r.tmp_dir()));  // trash는 삭제하지 않고 남긴다
+    bool has_trash = false;
+    for (const auto& entry : fs::directory_iterator(r.tmp_dir())) {
+        if (entry.is_directory() && entry.path().filename().string().starts_with("trash-")) {
+            has_trash = true;
+        }
+    }
+    CHECK(has_trash);
+    run_gc(r, {});
+    CHECK(fs::is_empty(r.tmp_dir()));  // gc가 tmp/*를 정리
+}
