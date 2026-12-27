@@ -19,6 +19,7 @@ set(REWIND_CORE_SOURCES
   src/ignore.cpp
   src/fsops.cpp
   src/store.cpp
+  src/diff.cpp
 )
 
 add_library(rewindcore STATIC ${REWIND_CORE_SOURCES})
@@ -44,6 +45,7 @@ add_executable(rewind_tests
   tests/test_ignore.cpp
   tests/test_fsops.cpp
   tests/test_store.cpp
+  tests/test_diff.cpp
 )
 target_link_libraries(rewind_tests PRIVATE rewindcore)
 target_compile_definitions(rewind_tests PRIVATE REWIND_BIN_PATH="$<TARGET_FILE:rewind>")
