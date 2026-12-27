@@ -24,6 +24,11 @@ set(REWIND_CORE_SOURCES
   src/diff.cpp
   src/cli.cpp
 )
+if(APPLE)
+  list(APPEND REWIND_CORE_SOURCES src/platform_macos.cpp)
+else()
+  message(FATAL_ERROR "No platform backend for this OS yet (only the macOS backend exists)")
+endif()
 
 add_library(rewindcore STATIC ${REWIND_CORE_SOURCES})
 if(NOT REWIND_CORE_SOURCES)
@@ -36,7 +41,9 @@ endif()
 target_include_directories(rewindcore PUBLIC include)
 target_include_directories(rewindcore SYSTEM PUBLIC third_party)
 target_compile_options(rewindcore PRIVATE -Wall -Wextra -Wpedantic -Werror)
-target_link_libraries(rewindcore PUBLIC "-framework CoreServices")
+if(APPLE)
+  target_link_libraries(rewindcore PUBLIC "-framework CoreServices")
+endif()
 
 add_executable(rewind src/main.cpp)
 target_link_libraries(rewind PRIVATE rewindcore)

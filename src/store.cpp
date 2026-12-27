@@ -2,6 +2,7 @@
 
 #include <rewind/fsops.hpp>
 #include <rewind/ignore.hpp>
+#include <rewind/platform.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -267,8 +268,8 @@ InitResult init_root(const fs::path& dir, const InitOptions& opts) {
     if (fs::exists(root.dot_rewind(), ec)) {
         throw Error("이미 초기화된 폴더입니다");
     }
-    if (!fsops::clonefile_supported(root_path)) {
-        throw Error("이 파일시스템은 APFS(CoW clone)가 필요합니다");
+    if (!fsops::clone_supported(root_path)) {
+        throw Error(platform::clone_requirement_message());
     }
 
     bool created_dot_rewind = false;

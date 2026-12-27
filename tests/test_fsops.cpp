@@ -128,9 +128,9 @@ TEST_CASE("path normalization and symlink component checks") {
     CHECK(fsops::has_symlink_component(t.path, "alias/file"));
     CHECK_FALSE(fsops::has_symlink_component(t.path, "alias"));        // 마지막 성분은 검사 안 함
     CHECK_FALSE(fsops::has_symlink_component(t.path, "real/file"));
-    CHECK(fsops::clonefile_supported(t.path));
-    CHECK_FALSE(fsops::clonefile_supported(t.path / "missing"));
-    CHECK_FALSE(fsops::clonefile_supported(t.path, [](const char*, const char*, int) { return -1; })); // 프로브 실패 경로
+    CHECK(fsops::clone_supported(t.path));
+    CHECK_FALSE(fsops::clone_supported(t.path / "missing"));
+    CHECK_FALSE(fsops::clone_supported(t.path, [](const std::filesystem::path&, const std::filesystem::path&) { return false; })); // 프로브 실패 경로
     fsops::atomic_write_file(t.path / "x.json", "abc"); fsops::atomic_write_file(t.path / "x.json", "def");
     CHECK(fsops::read_file(t.path / "x.json") == "def");
     CHECK_THROWS_AS(fsops::clone_entry(t.path / "x.json", t.path / "x.json"), Error);
