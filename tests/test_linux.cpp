@@ -17,14 +17,16 @@ namespace fs = std::filesystem;
 
 TEST_CASE("linux: FICLONE works for small and unaligned files") {
     TempDir t;
+    const fs::path src = t.path / "src";
+    fs::create_directories(src);
     {
-        std::ofstream(t.path / "small.txt") << "small";
-        std::ofstream(t.path / "odd.bin") << std::string(5000, 'x');
-        std::ofstream(t.path / "aligned.bin") << std::string(65536, 'y');
+        std::ofstream(src / "small.txt") << "small";
+        std::ofstream(src / "odd.bin") << std::string(5000, 'x');
+        std::ofstream(src / "aligned.bin") << std::string(65536, 'y');
     }
     CHECK(fsops::clone_supported(t.path));
     const fs::path dst = t.path / "clone";
-    fsops::clone_root_contents(t.path, dst, IgnoreRules::empty());
+    fsops::clone_root_contents(src, dst, IgnoreRules::empty());
     CHECK(fsops::read_file(dst / "small.txt") == "small");
     CHECK(fsops::read_file(dst / "odd.bin") == std::string(5000, 'x'));
     CHECK(fsops::read_file(dst / "aligned.bin") == std::string(65536, 'y'));

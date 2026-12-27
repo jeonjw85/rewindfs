@@ -60,7 +60,11 @@ TEST_CASE("run CLI parsing: -- required, verbatim child args, no-snapshot notice
     CHECK(run_cli({"run", "--"}, t.path).exit_code == 2);
     CHECK(run_cli({"run", "--help"}, t.path).exit_code == 0);
     CHECK(run_cli({"help", "run"}, t.path).exit_code == 0);
-    auto verbatim = run_cli({"run", "--no-snapshot", "--", "printf", "%s|", "--", "-x", "--rollback"}, t.path);
+    // sh keeps the positional arguments verbatim; `printf` alone differs
+    // between BSD and GNU in how it consumes a leading "--".
+    auto verbatim = run_cli({"run", "--no-snapshot", "--", "sh", "-c",
+                             "for a in \"$@\"; do printf '%s|' \"$a\"; done", "sh", "--", "-x", "--rollback"},
+                            t.path);
     CHECK(verbatim.exit_code == 0); CHECK(verbatim.out == "--|-x|--rollback|"); CHECK(verbatim.err.empty());
     auto bad = run_cli({"run", "--no-snapshot", "--", "sh", "-c", "exit 5"}, t.path);
     CHECK(bad.exit_code == 5); CHECK(bad.err == "rewind: exit 5\n");
