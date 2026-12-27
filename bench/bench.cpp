@@ -253,7 +253,7 @@ int main(int argc, char** argv) {
 
     try {
         TempDir tmp;
-        std::printf("bench root: %s\n", tmp.path.c_str());
+        std::printf("bench root: %s\n", tmp.path.string().c_str());
 
         const Scenario scenarios[] = {
             {"10k-files", 100, 100, 4096},

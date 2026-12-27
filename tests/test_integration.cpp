@@ -59,8 +59,13 @@ TEST_CASE("cli test helpers: spawn, pump, wait_exit, wait_until") {
     CHECK(proc.exited);
     CHECK(proc.exit_code == 0);
     CHECK(proc.out.find("init") != std::string::npos);
+#ifndef _WIN32
     CHECK(proc.out_fd == -1);
     CHECK(proc.err_fd == -1);
+#else
+    CHECK(proc.out_read == nullptr);
+    CHECK(proc.err_read == nullptr);
+#endif
     pump(proc);                                          // repeated pump after exit is safe
     CHECK(proc.exit_code == 0);
 
