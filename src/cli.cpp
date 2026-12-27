@@ -13,6 +13,7 @@
 
 #include <rewind/diff.hpp>
 #include <rewind/fsops.hpp>
+#include <rewind/run.hpp>
 #include <rewind/store.hpp>
 #include <rewind/types.hpp>
 #include <rewind/version.hpp>
@@ -40,6 +41,7 @@ void print_usage(std::ostream& os) {
        << "  forget SNAP                            delete a snapshot or pin\n"
        << "  restore (SNAP | --last) [--path REL] [--dry-run]  restore files from a snapshot\n"
        << "  undo                                   restore the latest snapshot (same as restore --last)\n"
+       << "  run [--rollback] [-m MSG] [--no-snapshot] -- CMD [ARGS...]  snapshot, then run a command\n"
        << "  help [command]                         show this help\n"
        << "\n"
        << "global options:\n"
@@ -50,7 +52,7 @@ void print_usage(std::ostream& os) {
 
 bool is_known_command(const std::string& name) {
     return name == "init" || name == "snap" || name == "log" || name == "diff" || name == "gc" ||
-           name == "forget" || name == "restore" || name == "undo" || name == "help";
+           name == "forget" || name == "restore" || name == "undo" || name == "run" || name == "help";
 }
 
 bool is_option_token(const std::string& token) {
@@ -527,6 +529,56 @@ int cmd_undo(const std::vector<std::string>& args, std::optional<fs::path>& root
     return run_restore(root, store::latest_id(root), std::nullopt, false);
 }
 
+int cmd_run(const std::vector<std::string>& args, std::optional<fs::path>& root_flag) {
+    run::RunOptions opts;
+    bool options_ended = false;
+    size_t i = 0;
+    for (; i < args.size();) {
+        const std::string token = args[i];
+        if (!options_ended && token == "--") {
+            options_ended = true;
+            ++i;
+            break;
+        }
+        if (!options_ended && is_option_token(token)) {
+            if (token == "--help" || token == "-h") {
+                throw HelpRequested{};
+            }
+            if (token == "--root") {
+                root_flag = fs::path(take_value(args, i, token));
+                continue;
+            }
+            if (token == "--rollback") {
+                opts.rollback = true;
+                ++i;
+                continue;
+            }
+            if (token == "-m") {
+                opts.message = take_value(args, i, token);
+                continue;
+            }
+            if (token == "--no-snapshot") {
+                opts.no_snapshot = true;
+                ++i;
+                continue;
+            }
+            throw UsageError("알 수 없는 옵션: " + token);
+        }
+        throw UsageError("run 명령에는 '--' 뒤에 실행할 명령이 필요합니다: run [options] -- CMD [ARGS...]");
+    }
+    if (!options_ended) {
+        throw UsageError("run 명령에는 '--'가 필요합니다: run [options] -- CMD [ARGS...]");
+    }
+    opts.argv.assign(args.begin() + static_cast<std::ptrdiff_t>(i), args.end());
+    if (opts.argv.empty()) {
+        throw UsageError("run 명령에는 실행할 명령이 필요합니다: run [options] -- CMD [ARGS...]");
+    }
+
+    const store::Root root = store::resolve_root(root_flag);
+    const run::RunResult result = run::run_command(root, opts);
+    return result.exit_code;
+}
+
 int cmd_help(const std::vector<std::string>& args) {
     std::optional<std::string> topic;
     bool options_ended = false;
@@ -621,6 +673,9 @@ int run_impl(int argc, char** argv) {
     }
     if (command == "undo") {
         return cmd_undo(rest, root_flag);
+    }
+    if (command == "run") {
+        return cmd_run(rest, root_flag);
     }
     if (command == "help") {
         return cmd_help(rest);
