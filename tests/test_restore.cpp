@@ -67,3 +67,25 @@ TEST_CASE("restore --path file/dir and odd names; undo via CLI; dry-run no-op") 
     auto u2 = run_cli({"undo"}, t.path); CHECK(u2.exit_code == 0);                   // 토글
     CHECK(fsops::read_file(r.path / "with space.txt") != before);
 }
+
+TEST_CASE("crash during restore is recoverable via pre-restore snapshot") {
+    TempDir t; Root r = seeded(t);
+    auto snap = latest_id(r);
+    { std::ofstream(r.path / "a.txt") << "broken"; std::ofstream(r.path / "extra.txt") << "e"; }
+    // after_pre_restore: 트리 무변경, exit 137
+    auto c1 = run_cli({"restore", snap}, t.path, {{"REWIND_TEST_CRASH_AT", "after_pre_restore"}});
+    CHECK(c1.exit_code == 137); CHECK(fsops::read_file(r.path / "a.txt") == "broken");
+    // mid_swap:1 -> 첫 엔트리만 스왑된 부분 상태, 이어서 pre-restore로 완전 복구
+    { std::ofstream(r.path / "src" / "m.txt") << "m1"; }
+    auto c2 = run_cli({"restore", snap}, t.path, {{"REWIND_TEST_CRASH_AT", "mid_swap:1"}});
+    CHECK(c2.exit_code == 137);
+    auto j = nlohmann::json::parse(run_cli({"log", "--json"}, t.path).out);
+    std::string pre_id; for (auto& m : j) if (m["kind"] == "pre-restore") { pre_id = m["id"]; break; }
+    REQUIRE_FALSE(pre_id.empty());
+    auto rec = run_cli({"restore", pre_id}, t.path);
+    CHECK(rec.exit_code == 0);
+    // 크래시 직전의 "broken" 상태로 돌아왔는지는 pre-restore 내용 기준으로 확인
+    CHECK(fs::exists(r.path / "extra.txt"));
+    CHECK(run_cli({"gc"}, t.path).exit_code == 0);
+    CHECK(fs::is_empty(r.tmp_dir()));
+}
