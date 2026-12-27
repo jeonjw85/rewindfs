@@ -22,7 +22,7 @@ if(NOT REWIND_CORE_SOURCES)
   # CMake requires at least one compilable source; use a generated placeholder
   # until the first core module is appended to REWIND_CORE_SOURCES.
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/rewindcore_stub.cpp"
-       "namespace rewind {\nvoid rewindcore_stub_anchor() {}\n}  // namespace rewind\n")
+       "namespace rewindfs {\nvoid rewindcore_stub_anchor() {}\n}  // namespace rewindfs\n")
   target_sources(rewindcore PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/rewindcore_stub.cpp")
 endif()
 target_include_directories(rewindcore PUBLIC include)
