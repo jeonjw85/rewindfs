@@ -339,16 +339,30 @@ void clone_link(const fs::path& src, const fs::path& dst) {
         throw_win(src);
     }
     if (tag == IO_REPARSE_TAG_SYMLINK) {
-        const auto* rdb = reinterpret_cast<const REPARSE_DATA_BUFFER*>(buf.data());
-        const auto& sym = rdb->SymbolicLinkReparseBuffer;
-        const wchar_t* base = reinterpret_cast<const wchar_t*>(
-            buf.data() + offsetof(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer));
+        // Minimal user-mode layout of a symlink reparse buffer (REPARSE_DATA_BUFFER
+        // is not exposed by every Windows SDK): tag(4) + length(2) + reserved(2),
+        // then SYMLINK_REPARSE_DATA followed by the UTF-16 path buffer.
+        struct ReparseHeader {
+            DWORD tag;
+            WORD data_length;
+            WORD reserved;
+        };
+        struct SymlinkReparse {
+            WORD substitute_offset;
+            WORD substitute_length;
+            WORD print_offset;
+            WORD print_length;
+            DWORD flags;
+            wchar_t path_buffer[1];
+        };
+        const auto* sym = reinterpret_cast<const SymlinkReparse*>(buf.data() + sizeof(ReparseHeader));
+        const wchar_t* base = sym->path_buffer;
         std::wstring target;
-        if (sym.PrintNameLength > 0) {
-            target.assign(base + sym.PrintNameOffset / sizeof(WCHAR), sym.PrintNameLength / sizeof(WCHAR));
+        if (sym->print_length > 0) {
+            target.assign(base + sym->print_offset / sizeof(WCHAR), sym->print_length / sizeof(WCHAR));
         } else {
-            target.assign(base + sym.SubstituteNameOffset / sizeof(WCHAR),
-                          sym.SubstituteNameLength / sizeof(WCHAR));
+            target.assign(base + sym->substitute_offset / sizeof(WCHAR),
+                          sym->substitute_length / sizeof(WCHAR));
             if (target.rfind(L"\\??\\", 0) == 0) {
                 target.erase(0, 4);
             }
