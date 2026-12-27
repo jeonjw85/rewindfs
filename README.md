@@ -322,10 +322,8 @@ tests/            doctest unit + integration tests (rewind_tests)
 bench/            benchmark harness with regression gates (rewind_bench)
 scripts/          demo.sh, install.sh, release.sh
 packaging/        rewindfs.rb.tmpl (Homebrew formula template)
-docs/             design spec, plan, release notes
+docs/             release notes
 ```
-
-The design spec and implementation plan live in [``]() and [``]().
 
 ## License
 
