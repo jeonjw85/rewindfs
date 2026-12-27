@@ -91,6 +91,7 @@ TEST_CASE("watch snapshots on change, ignores excluded and .rewind, emits deleti
     REQUIRE(ids_newdir.size() > n1);
     CHECK(fs::exists(t.path / ".rewind" / "snapshots" / ids_newdir[0] / "tree" / "newdir" / "x.txt"));
     n1 = ids_newdir.size();
+    sleep_ms(800); pump(proc); CHECK(auto_ids(t.path).size() == n1);             // 안정화 후 다음 단계
 
 #ifdef __APPLE__
     // 사용자 cp -c (clonefile)는 watermark 이후 id의 ItemCloned 이벤트로 감지되어야 한다.
