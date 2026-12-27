@@ -25,3 +25,26 @@ jobs:
         run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
+
+  windows:
+    needs: release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build rewind.exe (Release, x64)
+        run: cmake -S . -B build -A x64 && cmake --build build --config Release --target rewind
+
+      - name: Package Windows zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force stage\rewind | Out-Null
+          Copy-Item build\Release\rewind.exe stage\rewind\rewind.exe
+          Compress-Archive -Path stage\rewind -DestinationPath "rewindfs-${{ github.ref_name }}-windows-x64.zip" -Force
+          Get-Item "rewindfs-${{ github.ref_name }}-windows-x64.zip" | Format-List | Out-String | Write-Host
+
+      - name: Upload Windows zip to the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.ref_name }}" "rewindfs-${{ github.ref_name }}-windows-x64.zip" --clobber

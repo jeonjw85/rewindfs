@@ -106,7 +106,7 @@ On Windows (MSVC, build from a Developer PowerShell; the snapshot folder must be
 rewind 0.2.0
 ```
 
-`init` probes block-cloning support on the target volume and refuses plain NTFS with a message pointing at ReFS. The CI workflow (`windows` job) creates a ReFS VHD and runs the test suite on it.
+`init` probes block-cloning support on the target volume and refuses plain NTFS with a message pointing at ReFS. The CI workflow (`windows` job) creates a ReFS VHD and runs the test suite on it. Prebuilt x64 binaries are attached to each GitHub Release as `rewindfs-v<version>-windows-x64.zip`.
 
 ## 30-second demo
 
@@ -269,7 +269,7 @@ rewindfs is a complement, not a replacement: use git for history you want to sha
 ## Limitations
 
 - **macOS + APFS / Windows + ReFS.** Supported folders live on an APFS volume (macOS 13+, release binaries are universal `arm64` + `x86_64`) or on a **ReFS** volume (Windows 10/11, including Dev Drives). Plain NTFS does not support block cloning on current Windows builds, so `init` refuses it; Linux (`FICLONE` + `inotify`) is still on the roadmap.
-- **Windows block cloning needs cluster-aligned files.** On ReFS, files whose size is a 4 KiB multiple are block-cloned; smaller or unaligned files (many source/config files) are copied. Snapshots of many small files therefore cost more time and space on Windows than on APFS. Windows builds are source-only for now (no release binary or installer yet).
+- **Windows block cloning needs cluster-aligned files.** On ReFS, files whose size is a 4 KiB multiple are block-cloned; smaller or unaligned files (many source/config files) are copied. Snapshots of many small files therefore cost more time and space on Windows than on APFS. Prebuilt x64 binaries are attached to GitHub Releases as `rewindfs-v<version>-windows-x64.zip` (extract `rewind.exe` onto your PATH); there is no installer yet.
 - **Windows rename needs no open handles.** A directory cannot be renamed while any file inside it is open, so `restore` (and its top-level swap) fails if another process holds files open in the folder — stop writers first.
 - **Snapshots live inside the folder.** `.rewind/` is in the same directory, so it is not a backup: disk failure, losing the machine, or deleting the whole folder (including `.rewind`) removes the snapshots too. Copy or sync the folder elsewhere for real backups; do not use rewindfs as your only backup.
 - **Hardlinks are flattened.** Hardlinked files are cloned as separate files (`nlink = 1`); the link relationship is not restored.
@@ -290,7 +290,7 @@ rewindfs is a complement, not a replacement: use git for history you want to sha
 ## Roadmap
 
 - **Linux support** — `FICLONE` reflinks plus `inotify` watching.
-- **Windows packaging** — release zip, winget/Chocolatey or Scoop, and Dev Drive detection helper.
+- **Windows packaging** — winget/Chocolatey or Scoop packages, install script, and a Dev Drive detection helper.
 - **Background watcher** — a `launchd` agent install command so `watch` can run at login without a terminal.
 - **Smarter watch hints** — better deletion detection and recovery hints, including whole-directory removals.
 - **ACL / BSD flag preservation** — verify and document exactly what `clonefile` carries, and preserve the rest where possible.

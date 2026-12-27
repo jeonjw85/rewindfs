@@ -164,7 +164,7 @@ APFS 클론이 아껴 주는 건 파일 데이터이고, 파일마다 메타데�
 ## 한계
 
 - macOS 13+ / APFS 또는 Windows 10/11 + ReFS 전용, 일반 NTFS는 `init`이 거부, 리눅스는 로드맵 예정
-- Windows는 4KB 배수 파일만 블록 클론, 작은 파일·비정렬 파일은 복사 fallback이라 파일 수 많은 폴더에서 스냅샷 비용 증가, Windows 릴리스 바이너리·설치 프로그램은 아직 없음(소스 빌드)
+- Windows는 4KB 배수 파일만 블록 클론, 작은 파일·비정렬 파일은 복사 fallback이라 파일 수 많은 폴더에서 스냅샷 비용 증가, Windows x64 바이너리는 GitHub Releases의 `rewindfs-v<버전>-windows-x64.zip`으로 제공(`rewind.exe`), 설치 프로그램은 아직 없음
 - Windows에서는 폴더 안 파일이 하나라도 열려 있으면 디렉터리 rename 실패, 복원 전 쓰는 프로세스 정지 필수
 - Windows `watch`는 `ReadDirectoryChangesW` 기반(클론 원본 이벤트 워터마크 없음), 포그라운드 전용
 - `.rewind/`가 폴더 안에 있어 백업은 아님, 디스크 장애나 폴더 삭제 시 스냅샷도 같이 사라짐

@@ -31,7 +31,7 @@ Windows support (ReFS) and a platform boundary for copy-on-write snapshot backen
 - Requires a ReFS volume (Dev Drive or ReFS-formatted volume); plain NTFS is rejected by `init`.
 - Files smaller than or unaligned to 4 KiB are copied rather than block-cloned, so snapshots of many small files are slower and cost more space than on APFS.
 - Open file handles block directory renames on Windows: stop writers before restoring.
-- Windows binaries are built from source only (no release artifact/installer yet); the POSIX-only test suites (fsops, store, run) are compiled only on macOS/Unix for now.
+- Windows x64 binaries are attached to GitHub Releases as `rewindfs-v<version>-windows-x64.zip` (`rewind.exe`); no installer yet. The POSIX-only test suites (fsops, store, run) are compiled only on macOS/Unix for now.
 
 ## [0.1.0] - 2026-12-27
 
