@@ -62,7 +62,7 @@ $ curl -fsSL https://raw.githubusercontent.com/jeonjw85/rewindfs/main/scripts/in
 
 ### Build from source
 
-Requirements: macOS 13+ on APFS, Apple Clang with C++20 support (Xcode 15+ or Command Line Tools), CMake 3.20+. The only third-party code is the vendored [doctest](https://github.com/doctest/doctest) header used by the tests.
+Requirements: macOS 13+ on APFS, Apple Clang with C++20 support (Xcode 15+ or Command Line Tools), CMake 3.20+. Nothing extra needs to be installed, and there are no third-party runtime dependencies — only macOS system frameworks (the `CoreServices` framework, for FSEvents, linked automatically). Two MIT-licensed headers are vendored under `third_party/`: [nlohmann/json](https://github.com/nlohmann/json) 3.11.3 is compiled into `rewind` for JSON output and snapshot metadata, and [doctest](https://github.com/doctest/doctest) 2.4.11 is used by the tests only.
 
 ```console
 $ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
