@@ -1,13 +1,17 @@
-#include <cstring>
-#include <iostream>
+#include <cstdio>
+#include <exception>
 
-#include <rewind/version.hpp>
+#include <rewind/cli.hpp>
+#include <rewind/types.hpp>
 
 int main(int argc, char** argv) {
-    if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
-        std::cout << "rewind " << rewindfs::kVersion << '\n';
-        return 0;
+    try {
+        return rewindfs::cli::run(argc, argv);
+    } catch (const rewindfs::UsageError& e) {
+        fprintf(stderr, "rewind: %s\n", e.what());
+        return 2;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "rewind: %s\n", e.what());
+        return 1;
     }
-    std::cerr << "usage: rewind <command> [options]\n";
-    return 2;
 }
