@@ -1,0 +1,64 @@
+# Changelog
+
+All notable changes to rewindfs are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-27
+
+First public release. macOS 13+ (Ventura or later) on APFS; universal binary (`arm64` + `x86_64`).
+
+### Added
+
+- `rewind init` — creates `.rewind/` inside a folder, writes a default `.rewindignore`, adds `.rewind/` to `.gitignore` in git repositories, and takes the first snapshot.
+- `rewind snap [-m MSG] [--pin NAME] [--force]` — instant copy-on-write snapshot of the folder via APFS `clonefile`; named pins are protected from garbage collection.
+- `rewind log [-n N] [--stat] [--json]` — list snapshots newest first with optional change counts and JSON output.
+- `rewind diff A [B] [--json]` — compare two snapshots, or a snapshot against the live folder.
+- `rewind restore (SNAP | --last) [--path REL] [--dry-run]` — restore the whole folder or a single file/directory subtree. Saves a `pre-restore` snapshot first, so every restore is undoable.
+- `rewind undo` — shorthand for `restore --last` (toggles the previous restore).
+- `rewind run [--rollback] [-m MSG] [--no-snapshot] -- CMD [ARGS...]` — snapshots before running a command, records command/exit code/duration in snapshot metadata, passes the child's exit code through, and restores the snapshot automatically on failure with `--rollback`.
+- `rewind watch [--debounce MS] [--max-wait MS]` — foreground FSEvents watcher that snapshots after changes settle (default 2 s debounce, 30 s max wait) and prints a restore hint when a file is deleted.
+- `rewind gc [--dry-run]` and `rewind forget SNAP` — retention-based cleanup (20 newest, hourly for 24 h, daily for 7 days, pins kept forever), removal of incomplete snapshots and deferred restore trash, and immediate deletion of a snapshot or pin.
+- `.rewindignore` excludes (anchored patterns, `*` within a segment, trailing `/` for directories), applied at snapshot time and honoured by restores (union of current and snapshot rules; full-tree restores preserve nested excluded paths via a staging overlay).
+- Single-writer `flock` locking around snapshot/restore/gc operations.
+- `scripts/release.sh` — universal release build, tarball + `.sha256`, rendered Homebrew formula (`packaging/rewindfs.rb.tmpl`).
+- `scripts/install.sh` — checksum-verified one-line installer.
+- `scripts/demo.sh` — self-checking 30-second demo (failed migration rollback, deleted folder recovery).
+- `.github/workflows/release.yml` — publishes release artifacts on `v*` tags.
+- `bench/bench.cpp` (`rewind_bench --check`) — benchmark harness with four 5× regression gates.
+- MIT license, README (English + Korean summary), and release notes.
+
+### Performance
+
+Measured on Apple M5, 24 GiB RAM, macOS 27.2.1, APFS, Release build (`rewind_bench`, two runs at `3f902f9`):
+
+| Scenario | Files | Snapshot | Diff | Full restore (incl. `pre-restore`) | Snapshot metadata | 1 MB overwrite |
+|---|---|---|---|---|---|---|
+| 10k × 4 KB | 10,000 | 66–70 ms | 61–63 ms | 185–187 ms | 2.3–2.8 MiB (0.23–0.28 KiB/file) | — |
+| 100k × 1 KB | 100,000 | 748–763 ms | 631–661 ms | 1,964–2,023 ms | 28–30 MiB (0.29–0.30 KiB/file) | — |
+| 200 × 1 MB | 200 | 22–25 ms | 11–13 ms | 76–86 ms | 124–152 KiB | 1,024–1,028 KiB |
+
+- File data is shared copy-on-write; each snapshot adds roughly 0.3–0.45 KiB of metadata per file (measured 0.23–0.30 KiB/file).
+- All four regression gates pass (`snap_10k` ≤ 750 ms, `restore_10k` ≤ 1,750 ms, `snap_100k` ≤ 5,000 ms, `restore_100k` ≤ 12,500 ms).
+
+### Limitations
+
+- macOS + APFS only; Linux (`FICLONE` + inotify) is planned for v0.2.
+- Snapshots live in `.rewind/` inside the folder, so rewindfs is not a backup against disk loss or deleting the whole folder.
+- Hardlinks are flattened on clone.
+- Files being written can be snapshotted in a torn state; there is no quiescing.
+- FIFOs/sockets inside wholly-cloned subtrees are preserved as-is; top-level or slow-path special files are skipped.
+- A nested `.rewind` directory (depth ≥ 1) is treated as ordinary content.
+- ACLs and BSD file flags are not guaranteed to be preserved.
+- Restore moves replaced trees to `.rewind/tmp/trash-*`; space is reclaimed by `rewind gc` (deferred deletion keeps restore fast).
+- Watcher: an edit or `cp -c` to the same file during a snapshot (or within the ~20 ms settle window after it) can be coalesced with clone-source events and dropped; the next change triggers a snapshot.
+- `watch` runs in the foreground only; there is no launchd agent.
+- Quiesce processes that write to the tree before restoring.
+- `undo` / `restore --last` toggle because restores save a `pre-restore` snapshot first.
+- Some status messages are Korean-only.
+
+[Unreleased]: https://github.com/jeonjw85/rewindfs/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/jeonjw85/rewindfs/releases/tag/v0.1.0

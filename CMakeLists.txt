@@ -40,6 +40,7 @@ target_link_libraries(rewindcore PUBLIC "-framework CoreServices")
 
 add_executable(rewind src/main.cpp)
 target_link_libraries(rewind PRIVATE rewindcore)
+install(TARGETS rewind RUNTIME DESTINATION bin)
 
 add_executable(rewind_bench bench/bench.cpp)
 target_link_libraries(rewind_bench PRIVATE rewindcore)
