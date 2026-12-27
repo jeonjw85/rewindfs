@@ -127,7 +127,7 @@ DWORD clone_regular_native(const fs::path& src, const fs::path& dst, uint64_t si
     return err;
 }
 
-void apply_file_metadata(const fs::path& src, const fs::path& dst, const WIN32_FILE_ATTRIBUTE_DATA& fad) {
+void apply_file_metadata(const fs::path& dst, const WIN32_FILE_ATTRIBUTE_DATA& fad) {
     HANDLE h = CreateFileW(dst.c_str(), FILE_WRITE_ATTRIBUTES, kShareAll, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
@@ -254,7 +254,7 @@ void clone_regular_file(const fs::path& src, const fs::path& dst) {
             throw_win(dst);
         }
     }
-    apply_file_metadata(src, dst, fad);
+    apply_file_metadata(dst, fad);
 }
 
 void clone_directory(const fs::path& src, const fs::path& dst) {
@@ -274,7 +274,7 @@ void copy_directory_metadata(const fs::path& src, const fs::path& dst) {
     if (!GetFileAttributesExW(src.c_str(), GetFileExInfoStandard, &fad)) {
         throw_win(src);
     }
-    apply_file_metadata(src, dst, fad);
+    apply_file_metadata(dst, fad);
 }
 
 void create_directory(const fs::path& path, unsigned /*mode*/) {
