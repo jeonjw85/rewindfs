@@ -53,3 +53,35 @@ jobs:
         run: cmake --build build-release
       - name: Bench
         run: ./build-release/rewind_bench --check-ci
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create ReFS VHD for the test temp directory
+        shell: pwsh
+        run: |
+          $vhd = "$env:RUNNER_TEMP\rewind-ci.vhdx"
+          @"
+          create vdisk file="$vhd" maximum=4096 type=expandable
+          select vdisk file="$vhd"
+          attach vdisk
+          create partition primary
+          format fs=refs quick label=rewindci
+          assign letter=R
+          "@ | Set-Content -Path "$env:RUNNER_TEMP\diskpart.txt" -Encoding ASCII
+          diskpart /s "$env:RUNNER_TEMP\diskpart.txt"
+          Start-Sleep -Seconds 2
+          New-Item -ItemType Directory -Force R:\temp | Out-Null
+          Get-Volume -DriveLetter R | Format-List | Out-String | Write-Host
+      - name: Configure
+        run: cmake -S . -B build -A x64
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Test on ReFS temp volume
+        shell: pwsh
+        run: |
+          $env:TEMP = 'R:\temp'
+          $env:TMP = 'R:\temp'
+          ctest --test-dir build -C Release --output-on-failure

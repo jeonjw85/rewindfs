@@ -2,48 +2,47 @@
 
 // Test helpers in this header live in the global namespace so tests can use
 // them unqualified (e.g. `TempDir t;` or `run_cli(...)`) with or without a
-// `using namespace rewindfs;`. This rule applies to all helpers added here
-// (TempDir now; CliResult/run_cli/BackgroundProc/etc. in later tasks).
+// `using namespace rewindfs;`.
 
-#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <filesystem>
 #include <functional>
 #include <optional>
-#include <poll.h>
-#include <signal.h>
 #include <stdexcept>
 #include <string>
-#include <sys/wait.h>
 #include <thread>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 
-// Creates a unique temporary directory under $TMPDIR (falling back to /tmp)
-// and removes it recursively on destruction.
+#include <rewind/platform.hpp>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+// Creates a unique temporary directory under the system temp directory
+// ($TMPDIR on Unix) and removes it recursively on destruction. On Windows this
+// honors TEMP/TMP, so CI can point it at a ReFS volume.
 struct TempDir {
     std::filesystem::path path;
 
-    TempDir() {
-        const char* tmp = std::getenv("TMPDIR");
-        std::string tmpl = std::string(tmp != nullptr && *tmp != '\0' ? tmp : "/tmp");
-        if (tmpl.back() != '/') {
-            tmpl.push_back('/');
-        }
-        tmpl += "rewind-test-XXXXXX";
-
-        std::vector<char> buf(tmpl.begin(), tmpl.end());
-        buf.push_back('\0');
-        if (::mkdtemp(buf.data()) == nullptr) {
-            throw std::runtime_error("mkdtemp failed for " + tmpl);
-        }
-        path = buf.data();
-    }
+    TempDir() : path(rewindfs::platform::make_temp_dir("rewind-test-")) {}
 
     ~TempDir() {
         std::error_code ec;
@@ -53,6 +52,253 @@ struct TempDir {
     TempDir(const TempDir&) = delete;
     TempDir& operator=(const TempDir&) = delete;
 };
+
+struct CliResult {
+    int exit_code = -1;
+    std::string out, err;
+};
+
+struct BackgroundProc {
+    long pid = 0;  // process id (POSIX pid_t value on Unix, DWORD on Windows)
+    std::string out, err;
+    int exit_code = -1;
+    bool exited = false;
+#ifdef _WIN32
+    HANDLE process = nullptr;
+    HANDLE out_read = nullptr;
+    HANDLE err_read = nullptr;
+#else
+    int out_fd = -1, err_fd = -1;
+#endif
+};
+
+inline void sleep_ms(int ms) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+}
+
+inline bool wait_exit(BackgroundProc& proc, int timeout_ms);
+
+#ifdef _WIN32
+
+namespace rewind_test_detail {
+
+constexpr DWORD kStatusControlC = 0xC000013Au;
+
+inline std::wstring widen(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    const int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (len <= 0) return std::wstring();
+    std::wstring w(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), len);
+    return w;
+}
+
+inline std::wstring quote_arg(const std::wstring& arg) {
+    if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
+        return arg;
+    }
+    std::wstring out = L"\"";
+    for (auto it = arg.begin();; ++it) {
+        size_t backslashes = 0;
+        while (it != arg.end() && *it == L'\\') {
+            ++it;
+            ++backslashes;
+        }
+        if (it == arg.end()) {
+            out.append(backslashes * 2, L'\\');
+            break;
+        }
+        if (*it == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+        } else {
+            out.append(backslashes, L'\\');
+            out.push_back(*it);
+        }
+    }
+    out.push_back(L'"');
+    return out;
+}
+
+inline std::wstring rewind_binary_path() {
+    wchar_t buf[MAX_PATH] = {};
+    const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    std::filesystem::path exe_dir = std::filesystem::path(std::wstring(buf, n)).parent_path();
+    return (exe_dir / L"rewind.exe").wstring();
+}
+
+class EnvRestore {
+public:
+    explicit EnvRestore(const std::vector<std::pair<std::string, std::string>>& env) {
+        for (const auto& [key, value] : env) {
+            const std::wstring wkey = widen(key);
+            const DWORD need = GetEnvironmentVariableW(wkey.c_str(), nullptr, 0);
+            std::optional<std::wstring> old;
+            if (need > 0) {
+                std::wstring buf(need, L'\0');
+                const DWORD got = GetEnvironmentVariableW(wkey.c_str(), buf.data(), need);
+                buf.resize(got);
+                old = buf;
+            }
+            saved_.push_back({wkey, old});
+            SetEnvironmentVariableW(wkey.c_str(), widen(value).c_str());
+        }
+    }
+    ~EnvRestore() {
+        for (const auto& [key, old] : saved_) {
+            SetEnvironmentVariableW(key.c_str(), old.has_value() ? old->c_str() : nullptr);
+        }
+    }
+    EnvRestore(const EnvRestore&) = delete;
+    EnvRestore& operator=(const EnvRestore&) = delete;
+
+private:
+    std::vector<std::pair<std::wstring, std::optional<std::wstring>>> saved_;
+};
+
+inline void close_handle(HANDLE& h) {
+    if (h != nullptr && h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+    }
+    h = nullptr;
+}
+
+}  // namespace rewind_test_detail
+
+// Starts rewind.exe with pipes wired to stdout/stderr. When new_group is true
+// the child gets its own process group so the test can deliver CTRL_BREAK_EVENT.
+inline BackgroundProc spawn_cli_impl(const std::vector<std::string>& args, const std::filesystem::path& cwd,
+                                     const std::vector<std::pair<std::string, std::string>>& env, bool new_group) {
+    using namespace rewind_test_detail;
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE out_r = nullptr, out_w = nullptr, err_r = nullptr, err_w = nullptr;
+    if (!CreatePipe(&out_r, &out_w, &sa, 0)) {
+        throw std::runtime_error("spawn_cli: CreatePipe failed");
+    }
+    if (!CreatePipe(&err_r, &err_w, &sa, 0)) {
+        CloseHandle(out_r);
+        CloseHandle(out_w);
+        throw std::runtime_error("spawn_cli: CreatePipe failed");
+    }
+    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(out_w, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    SetHandleInformation(err_w, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+
+    std::wstring cmd = quote_arg(rewind_binary_path());
+    for (const std::string& a : args) {
+        cmd.push_back(L' ');
+        cmd += quote_arg(widen(a));
+    }
+    std::vector<wchar_t> cmdbuf(cmd.begin(), cmd.end());
+    cmdbuf.push_back(L'\0');
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = out_w;
+    si.hStdError = err_w;
+    PROCESS_INFORMATION pi{};
+    DWORD flags = new_group ? CREATE_NEW_PROCESS_GROUP : 0;
+    BOOL ok = FALSE;
+    {
+        EnvRestore restore(env);
+        const std::wstring wcwd = cwd.wstring();
+        ok = CreateProcessW(nullptr, cmdbuf.data(), nullptr, nullptr, TRUE, flags, nullptr,
+                            wcwd.empty() ? nullptr : wcwd.c_str(), &si, &pi);
+    }
+    CloseHandle(out_w);
+    CloseHandle(err_w);
+    if (!ok) {
+        const DWORD err = GetLastError();
+        CloseHandle(out_r);
+        CloseHandle(err_r);
+        throw std::runtime_error("spawn_cli: CreateProcessW failed: " + std::to_string(err));
+    }
+    CloseHandle(pi.hThread);
+    BackgroundProc proc;
+    proc.pid = static_cast<long>(pi.dwProcessId);
+    proc.process = pi.hProcess;
+    proc.out_read = out_r;
+    proc.err_read = err_r;
+    return proc;
+}
+
+inline BackgroundProc spawn_cli(const std::vector<std::string>& args, const std::filesystem::path& cwd) {
+    return spawn_cli_impl(args, cwd, {}, true);
+}
+
+namespace rewind_test_detail {
+
+inline void drain_handle(HANDLE& h, std::string& sink, bool process_gone) {
+    if (h == nullptr) {
+        return;
+    }
+    for (;;) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr)) {
+            close_handle(h);
+            return;
+        }
+        if (avail == 0) {
+            if (process_gone) {
+                close_handle(h);
+            }
+            return;
+        }
+        char buf[4096];
+        DWORD got = 0;
+        if (!ReadFile(h, buf, avail < sizeof(buf) ? avail : static_cast<DWORD>(sizeof(buf)), &got, nullptr) || got == 0) {
+            close_handle(h);
+            return;
+        }
+        sink.append(buf, got);
+    }
+}
+
+}  // namespace rewind_test_detail
+
+inline void pump(BackgroundProc& proc) {
+    rewind_test_detail::drain_handle(proc.out_read, proc.out, proc.exited);
+    rewind_test_detail::drain_handle(proc.err_read, proc.err, proc.exited);
+    if (proc.process != nullptr && !proc.exited) {
+        if (WaitForSingleObject(proc.process, 0) == WAIT_OBJECT_0) {
+            DWORD code = 0;
+            GetExitCodeProcess(proc.process, &code);
+            proc.exited = true;
+            if (code == rewind_test_detail::kStatusControlC) {
+                proc.exit_code = 130;
+            } else {
+                proc.exit_code = static_cast<int>(code);
+            }
+            CloseHandle(proc.process);
+            proc.process = nullptr;
+            rewind_test_detail::drain_handle(proc.out_read, proc.out, true);
+            rewind_test_detail::drain_handle(proc.err_read, proc.err, true);
+        }
+    }
+}
+
+inline CliResult run_cli(const std::vector<std::string>& args,
+                         const std::optional<std::filesystem::path>& cwd = std::nullopt,
+                         const std::vector<std::pair<std::string, std::string>>& env = {}) {
+    BackgroundProc proc = spawn_cli_impl(args, cwd.has_value() ? *cwd : std::filesystem::current_path(), env, false);
+    const bool done = wait_exit(proc, 10 * 60 * 1000);
+    CliResult result;
+    result.exit_code = done ? proc.exit_code : -1;
+    result.out = proc.out;
+    result.err = proc.err;
+    return result;
+}
+
+inline void stop_cli(BackgroundProc& proc) {
+    if (proc.process != nullptr && !proc.exited) {
+        GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, static_cast<DWORD>(proc.pid));
+    }
+}
+
+#else  // POSIX
 
 namespace rewind_test_detail {
 
@@ -111,11 +357,6 @@ inline void close_pipe(int fds[2]) {
 }
 
 }  // namespace rewind_test_detail
-
-struct CliResult {
-    int exit_code = -1;
-    std::string out, err;
-};
 
 // Runs the rewind binary to completion, capturing stdout/stderr without
 // deadlocking even when either stream is large.
@@ -209,14 +450,6 @@ inline CliResult run_cli(const std::vector<std::string>& args,
     return result;
 }
 
-struct BackgroundProc {
-    pid_t pid = -1;
-    int out_fd = -1, err_fd = -1;
-    std::string out, err;
-    int exit_code = -1;
-    bool exited = false;
-};
-
 // Starts the rewind binary with non-blocking stdout/stderr pipes and returns
 // immediately. Callers use pump()/wait_exit()/wait_until() to make progress.
 inline BackgroundProc spawn_cli(const std::vector<std::string>& args, const std::filesystem::path& cwd) {
@@ -252,7 +485,7 @@ inline BackgroundProc spawn_cli(const std::vector<std::string>& args, const std:
     }
 
     BackgroundProc proc;
-    proc.pid = pid;
+    proc.pid = static_cast<long>(pid);
     proc.out_fd = out_pipe[0];
     proc.err_fd = err_pipe[0];
     return proc;
@@ -296,8 +529,8 @@ inline void pump(BackgroundProc& proc) {
     rewind_test_detail::drain_fd(proc.err_fd, proc.err);
     if (proc.pid > 0 && !proc.exited) {
         int status = 0;
-        const pid_t waited = ::waitpid(proc.pid, &status, WNOHANG);
-        if (waited == proc.pid) {
+        const pid_t waited = ::waitpid(static_cast<pid_t>(proc.pid), &status, WNOHANG);
+        if (waited == static_cast<pid_t>(proc.pid)) {
             proc.exited = true;
             proc.exit_code = rewind_test_detail::exit_code_from_status(status);
             // The child is gone, so no more bytes can arrive; drain whatever
@@ -310,9 +543,13 @@ inline void pump(BackgroundProc& proc) {
     }
 }
 
-inline void sleep_ms(int ms) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+inline void stop_cli(BackgroundProc& proc) {
+    if (proc.pid > 0 && !proc.exited) {
+        ::kill(static_cast<pid_t>(proc.pid), SIGTERM);
+    }
 }
+
+#endif  // platform
 
 // Pumps until the process has exited or timeout_ms elapses. Returns true when
 // the process has exited (with exit_code populated).

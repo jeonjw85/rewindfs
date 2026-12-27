@@ -1,3 +1,4 @@
+#ifndef _WIN32
 #include <doctest/doctest.h>
 #include <nlohmann/json.hpp>
 #include <rewind/store.hpp>
@@ -74,3 +75,4 @@ TEST_CASE("run CLI parsing: -- required, verbatim child args, no-snapshot notice
     auto missing_root = run_cli({"run", "--", "/nonexistent/rewind-cmd"}, t.path);
     CHECK(missing_root.exit_code == 127);
 }
+#endif  // !_WIN32

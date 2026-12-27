@@ -1,3 +1,4 @@
+#ifndef _WIN32
 #include <doctest/doctest.h>
 #include <rewind/store.hpp>
 #include <rewind/ignore.hpp>
@@ -169,3 +170,4 @@ TEST_CASE("auto_gc prunes after snapshot; forget rules") {
     CHECK_FALSE(fs::exists(r.snapshot_dir(pin.id)));
     CHECK_THROWS_WITH_AS(forget_snapshot(r, "nope"), doctest::Contains("스냅샷을 찾을 수 없습니다"), Error);
 }
+#endif  // !_WIN32

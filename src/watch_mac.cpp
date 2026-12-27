@@ -27,20 +27,6 @@ bool is_ignorable_clone_event(uint32_t flags, uint64_t event_id, uint64_t waterm
     return (flags & static_cast<uint32_t>(kFSEventStreamEventFlagItemCloned)) != 0 && event_id <= watermark;
 }
 
-WatchAction debounce_decide(const DebounceState& state, std::chrono::steady_clock::time_point now,
-                            int debounce_ms, int max_wait_ms) {
-    if (!state.dirty) {
-        return WatchAction::Wait;
-    }
-    if (now - state.last_event >= std::chrono::milliseconds(debounce_ms)) {
-        return WatchAction::Snapshot;
-    }
-    if (now - state.first_dirty >= std::chrono::milliseconds(max_wait_ms)) {
-        return WatchAction::Snapshot;
-    }
-    return WatchAction::Wait;
-}
-
 namespace {
 
 namespace fs = std::filesystem;

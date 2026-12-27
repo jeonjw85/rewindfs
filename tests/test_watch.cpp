@@ -1,12 +1,16 @@
 #include <doctest/doctest.h>
 #include <nlohmann/json.hpp>
+#ifdef __APPLE__
 #include <CoreServices/CoreServices.h>
+#endif
 #include <rewind/watch.hpp>
 #include <rewind/store.hpp>
 #include <fstream>
+#ifndef _WIN32
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 #include "helpers.hpp"
 using namespace rewindfs; using namespace rewindfs::watch; using namespace rewindfs::store; namespace fs = std::filesystem;
 
@@ -26,6 +30,7 @@ TEST_CASE("debounce_decide pure state machine") {
     CHECK(debounce_decide(s, t0 + milliseconds(29500), 2000, 30000) == WatchAction::Wait);
 }
 
+#ifdef __APPLE__
 TEST_CASE("is_ignorable_clone_event watermark predicate") {
     CHECK(is_ignorable_clone_event(kFSEventStreamEventFlagItemCloned, 5, 10) == true);
     CHECK(is_ignorable_clone_event(kFSEventStreamEventFlagItemCloned, 11, 10) == false);
@@ -52,6 +57,7 @@ static void run_copy_clone(const fs::path& src, const fs::path& dst) {
     REQUIRE(WIFEXITED(status));
     REQUIRE(WEXITSTATUS(status) == 0);
 }
+#endif  // __APPLE__
 
 static std::vector<std::string> auto_ids(const fs::path& root) {
     std::vector<std::string> r;
@@ -74,6 +80,7 @@ TEST_CASE("watch snapshots on change, ignores excluded and .rewind, emits deleti
     { std::ofstream(t.path / "node_modules" / "x.js") << "x"; }
     sleep_ms(800); pump(proc); CHECK(auto_ids(t.path).size() == n1);             // 제외 경로 무시
 
+#ifdef __APPLE__
     // 사용자 cp -c (clonefile)는 watermark 이후 id의 ItemCloned 이벤트로 감지되어야 한다.
     run_copy_clone(t.path / "a.txt", t.path / "a-clone.txt");
     wait_until([&] { return auto_ids(t.path).size() > n1; }, 5000);
@@ -91,14 +98,24 @@ TEST_CASE("watch snapshots on change, ignores excluded and .rewind, emits deleti
     CHECK(auto_ids(t.path).size() > n2);
     size_t n3 = auto_ids(t.path).size();
     sleep_ms(800); pump(proc); CHECK(auto_ids(t.path).size() == n3);             // 편집 감지 스냅샷 후 자기 트리거 없음
+#else
+    size_t n3 = n1;
+#endif
 
     auto prev = auto_ids(t.path)[0];
     { std::ofstream(t.path / "b.txt") << "b1"; } fs::remove(t.path / "a.txt");
     wait_until([&] { return auto_ids(t.path).size() > n3; }, 5000);
     wait_until([&] { pump(proc); return proc.err.find("hint:") != std::string::npos; }, 5000);
     CHECK(proc.err.find(prev) != std::string::npos);                               // 삭제 힌트가 직전 스냅샷 id 안내
-    kill(proc.pid, SIGTERM);
+    stop_cli(proc);
     CHECK(wait_exit(proc, 3000)); CHECK(proc.exit_code == 0);
-    if (!proc.exited) { kill(proc.pid, SIGKILL); wait_exit(proc, 1000); }
+    if (!proc.exited) {
+#ifdef _WIN32
+        if (proc.process != nullptr) TerminateProcess(proc.process, 1);
+#else
+        kill(static_cast<pid_t>(proc.pid), SIGKILL);
+#endif
+        wait_exit(proc, 1000);
+    }
     pump(proc);
 }

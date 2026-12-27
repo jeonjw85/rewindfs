@@ -1,4 +1,5 @@
 #include <doctest/doctest.h>
+#include <chrono>
 #include <rewind/diff.hpp>
 #include <rewind/store.hpp>
 #include <rewind/fsops.hpp>
@@ -6,20 +7,21 @@
 #include "helpers.hpp"
 
 #include <fstream>
-#include <fcntl.h>
-#include <sys/stat.h>
 
 using namespace rewindfs; using namespace rewindfs::diff; namespace fs = std::filesystem;
 
 static void wr(const fs::path& p, const std::string& s) { fs::create_directories(p.parent_path()); std::ofstream(p) << s; }
+static void set_mtime(const fs::path& p, std::filesystem::file_time_type t) {
+    std::error_code ec; fs::last_write_time(p, t, ec); REQUIRE_FALSE(ec);
+}
 
 TEST_CASE("diff_trees classifies A/M/D, symlinks, kind changes, fast path") {
     TempDir t; fs::path a = t.path / "a", b = t.path / "b";
     wr(a / "same.txt", "abc"); wr(b / "same.txt", "abc");
-    struct timespec ts[2] = {{1700000000, 0}, {1700000000, 0}};
-    utimensat(AT_FDCWD, (a / "same.txt").c_str(), ts, 0); utimensat(AT_FDCWD, (b / "same.txt").c_str(), ts, 0);
+    const auto old_time = std::filesystem::file_time_type(std::chrono::seconds(1700000000));
+    set_mtime(a / "same.txt", old_time); set_mtime(b / "same.txt", old_time);
     wr(a / "touched.txt", "abc"); wr(b / "touched.txt", "abc");     // mtime 다름, 내용 같음 -> 무시
-    utimensat(AT_FDCWD, (a / "touched.txt").c_str(), ts, 0);
+    set_mtime(a / "touched.txt", old_time);
     wr(a / "mod.txt", "abc"); wr(b / "mod.txt", "abcde");
     wr(a / "del.txt", "x"); wr(b / "add.txt", "y");
     fs::create_symlink("one", a / "link"); fs::create_symlink("two", b / "link");

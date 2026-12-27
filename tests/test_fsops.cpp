@@ -1,3 +1,4 @@
+#ifndef _WIN32
 #include <doctest/doctest.h>
 #include <rewind/fsops.hpp>
 #include <rewind/ignore.hpp>
@@ -136,3 +137,4 @@ TEST_CASE("path normalization and symlink component checks") {
     CHECK_THROWS_AS(fsops::clone_entry(t.path / "x.json", t.path / "x.json"), Error);
     fsops::test_crash_point("anything");   // 환경변수 미설정 -> 그냥 반환
 }
+#endif  // !_WIN32

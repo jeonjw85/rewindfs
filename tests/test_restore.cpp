@@ -54,7 +54,7 @@ TEST_CASE("restore --path file/dir and odd names; undo via CLI; dry-run no-op") 
     CHECK_THROWS_WITH_AS(restore_snapshot(r, {.snapshot_id = snap.id, .path = "../x"}), doctest::Contains("--path"), Error);
     CHECK_THROWS_AS(restore_snapshot(r, {.snapshot_id = snap.id, .path = ".rewind/config.json"}), Error);
     CHECK_THROWS_WITH_AS(restore_snapshot(r, {.snapshot_id = snap.id, .path = "src/missing"}), doctest::Contains("스냅샷에 해당 경로가 없습니다"), Error);
-    fs::create_symlink(t.path, r.path / "escape");
+    fs::create_directory_symlink(t.path, r.path / "escape");
     CHECK_THROWS_WITH_AS(restore_snapshot(r, {.snapshot_id = snap.id, .path = "escape/a.txt"}), doctest::Contains("심링크를 통과하는 경로"), Error);
     // CLI undo 토글 + dry-run
     auto u1 = run_cli({"undo"}, t.path); CHECK(u1.exit_code == 0); CHECK(u1.out.find("restored ") != std::string::npos);
@@ -116,7 +116,7 @@ TEST_CASE("full restore preserves nested excluded paths; --path rejects snapshot
     CHECK(fsops::read_file(r.path / "newpkg" / "node_modules" / "y.js") == "y");             // live-only 디렉터리 안 제외 항목 보존
     CHECK_FALSE(fs::exists(r.path / "newpkg" / "other.txt"));                                // 같은 디렉터리의 비제외 항목은 삭제
     TempDir outside; { std::ofstream(outside.path / "secret.txt") << "s"; }
-    fs::create_symlink(outside.path, r.path / "lnk");
+    fs::create_directory_symlink(outside.path, r.path / "lnk");
     auto with_link = store::create_snapshot(r, {.kind = SnapshotKind::Manual, .message = "lnk"});
     fs::remove(r.path / "lnk"); fs::create_directories(r.path / "lnk");
     { std::ofstream(r.path / "lnk" / "local.txt") << "l"; }

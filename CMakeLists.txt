@@ -26,14 +26,14 @@ set(REWIND_CORE_SOURCES
   src/fsops.cpp
   src/store.cpp
   src/run.cpp
-  src/watch.cpp
+  src/watch_common.cpp
   src/diff.cpp
   src/cli.cpp
 )
 if(APPLE)
-  list(APPEND REWIND_CORE_SOURCES src/platform_macos.cpp)
+  list(APPEND REWIND_CORE_SOURCES src/platform_macos.cpp src/watch_mac.cpp)
 elseif(WIN32)
-  list(APPEND REWIND_CORE_SOURCES src/platform_win.cpp)
+  list(APPEND REWIND_CORE_SOURCES src/platform_win.cpp src/watch_win.cpp)
 else()
   message(FATAL_ERROR "No platform backend for this OS yet")
 endif()
@@ -54,24 +54,25 @@ add_executable(rewind_bench bench/bench.cpp)
 target_link_libraries(rewind_bench PRIVATE rewindcore)
 target_compile_options(rewind_bench PRIVATE ${REWIND_WARN_FLAGS})
 
+add_executable(rewind_tests
+  tests/test_main.cpp
+  tests/smoke_test.cpp
+  tests/test_types.cpp
+  tests/test_ignore.cpp
+  tests/test_fsops.cpp
+  tests/test_store.cpp
+  tests/test_diff.cpp
+  tests/test_restore.cpp
+  tests/test_integration.cpp
+  tests/test_run.cpp
+  tests/test_watch.cpp
+  tests/test_windows.cpp
+)
+target_link_libraries(rewind_tests PRIVATE rewindcore)
 if(NOT WIN32)
-  # The doctest suite still relies on POSIX test helpers (fork/exec, symlinks,
-# xattrs, chmod semantics); the Windows test port lands with the Windows backend.
-  add_executable(rewind_tests
-    tests/test_main.cpp
-    tests/smoke_test.cpp
-    tests/test_types.cpp
-    tests/test_ignore.cpp
-    tests/test_fsops.cpp
-    tests/test_store.cpp
-    tests/test_diff.cpp
-    tests/test_restore.cpp
-    tests/test_integration.cpp
-    tests/test_run.cpp
-    tests/test_watch.cpp
-  )
-  target_link_libraries(rewind_tests PRIVATE rewindcore)
   target_compile_definitions(rewind_tests PRIVATE REWIND_BIN_PATH="$<TARGET_FILE:rewind>")
-  add_dependencies(rewind_tests rewind)
-  add_test(NAME rewind_tests COMMAND rewind_tests)
+else()
+  target_compile_options(rewind_tests PRIVATE /utf-8)
 endif()
+add_dependencies(rewind_tests rewind)
+add_test(NAME rewind_tests COMMAND rewind_tests)
