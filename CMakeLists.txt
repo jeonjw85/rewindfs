@@ -41,6 +41,10 @@ target_link_libraries(rewindcore PUBLIC "-framework CoreServices")
 add_executable(rewind src/main.cpp)
 target_link_libraries(rewind PRIVATE rewindcore)
 
+add_executable(rewind_bench bench/bench.cpp)
+target_link_libraries(rewind_bench PRIVATE rewindcore)
+target_compile_options(rewind_bench PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
 add_executable(rewind_tests
   tests/test_main.cpp
   tests/smoke_test.cpp

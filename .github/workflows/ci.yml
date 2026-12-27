@@ -35,3 +35,14 @@ jobs:
         run: cmake -S . -B build-universal -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
       - name: Build
         run: cmake --build build-universal
+
+  bench:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build-release
+      - name: Bench
+        run: ./build-release/rewind_bench --check
