@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <sys/clonefile.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 namespace rewindfs::fsops {
@@ -51,7 +52,16 @@ void clone_one(const fs::path& src, const fs::path& dst, const struct stat& st) 
     if (::clonefile(src.c_str(), dst.c_str(), 0) != 0) {
         throw_errno(src);
     }
+    if (S_ISDIR(st.st_mode)) {
+        // clonefile()은 복제된 디렉터리의 mtime을 현재 시각으로 바꾸므로 원본 값을 복원한다.
+        const struct timespec times[2] = {st.st_atimespec, st.st_mtimespec};
+        if (::utimensat(AT_FDCWD, dst.c_str(), times, AT_SYMLINK_NOFOLLOW) != 0) {
+            throw_errno(dst);
+        }
+    }
 }
+
+void copy_xattrs_best_effort(const fs::path& src, const fs::path& dst);
 
 void clone_dir_contents(const fs::path& src_dir, const fs::path& dst_dir, const std::string& rel_prefix,
                         const IgnoreRules& rules, CloneStats* stats) {
@@ -77,7 +87,7 @@ void clone_dir_contents(const fs::path& src_dir, const fs::path& dst_dir, const 
         const bool is_dir = fs::is_directory(status);
         const bool is_regular = fs::is_regular_file(status);
         const bool is_symlink = fs::is_symlink(status);
-        if (name == ".rewind" || rules.is_excluded(child_rel, is_dir)) {
+        if (rules.is_excluded(child_rel, is_dir)) {
             continue;
         }
         if (!is_dir && !is_regular && !is_symlink) {
@@ -101,13 +111,52 @@ void clone_dir_contents(const fs::path& src_dir, const fs::path& dst_dir, const 
                     throw_errno(dst_child);
                 }
                 clone_dir_contents(src_child, dst_child, child_rel, rules, stats);
+                copy_xattrs_best_effort(src_child, dst_child);
                 if (::chmod(dst_child.c_str(), child_st.st_mode & 07777) != 0) {
+                    throw_errno(dst_child);
+                }
+                const struct timespec times[2] = {child_st.st_atimespec, child_st.st_mtimespec};
+                if (::utimensat(AT_FDCWD, dst_child.c_str(), times, AT_SYMLINK_NOFOLLOW) != 0) {
                     throw_errno(dst_child);
                 }
             }
         } else {
             clone_entry(src_child, dst_child);
         }
+    }
+}
+
+void copy_xattrs_best_effort(const fs::path& src, const fs::path& dst) {
+    const ssize_t size = ::listxattr(src.c_str(), nullptr, 0, XATTR_NOFOLLOW);
+    if (size <= 0) {
+        return;
+    }
+    std::vector<char> names(static_cast<size_t>(size));
+    const ssize_t got = ::listxattr(src.c_str(), names.data(), names.size(), XATTR_NOFOLLOW);
+    if (got <= 0) {
+        return;
+    }
+    size_t offset = 0;
+    const size_t total = static_cast<size_t>(got);
+    while (offset < total) {
+        const char* name = names.data() + offset;
+        const size_t name_len = ::strnlen(name, total - offset);
+        if (name_len == 0 || name_len == total - offset) {
+            break;
+        }
+        offset += name_len + 1;
+        const ssize_t value_size = ::getxattr(src.c_str(), name, nullptr, 0, 0, XATTR_NOFOLLOW);
+        if (value_size < 0) {
+            continue;
+        }
+        std::vector<char> value(static_cast<size_t>(value_size));
+        if (value_size > 0) {
+            if (::getxattr(src.c_str(), name, value.data(), value.size(), 0, XATTR_NOFOLLOW) < 0) {
+                continue;
+            }
+        }
+        ::setxattr(dst.c_str(), name, value_size > 0 ? value.data() : "", static_cast<size_t>(value_size), 0,
+                   XATTR_NOFOLLOW);
     }
 }
 

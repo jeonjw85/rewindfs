@@ -77,6 +77,43 @@ TEST_CASE("special files are skipped and odd names roundtrip") {
     fsops::remove_tree(dst);
 }
 
+TEST_CASE("nested special files and .rewind in fast/slow paths; slow-path dir metadata parity") {
+    TempDir t; fs::path src = t.path / "src";
+    fs::create_directories(src / "fast" / "deep");
+    fs::create_directories(src / "slow" / "skip");
+    fs::create_directories(src / "slow" / ".rewind");
+    { std::ofstream(src / "slow" / ".rewind" / "inner.txt") << "inner"; }
+    fs::create_directories(src / ".rewind" / "snapshots");
+    { std::ofstream(src / ".rewind" / "snapshots" / "store.txt") << "store"; }
+    fs::create_directories(src / "sub" / ".rewind");
+    { std::ofstream(src / "sub" / ".rewind" / "inner.txt") << "sub-inner"; }
+    REQUIRE(mkfifo((src / "fast" / "deep" / "sock.fifo").c_str(), 0600) == 0);   // 빠른 경로 서브트리 안
+    REQUIRE(mkfifo((src / "slow" / "pipe.fifo").c_str(), 0600) == 0);            // 느린 경로 안
+    fs::create_directories(src / "slow" / "ro"); { std::ofstream(src / "slow" / "ro" / "f.txt") << "f"; }
+    setxattr((src / "slow" / "ro").c_str(), "user.dirtest", "v", 1, 0, 0);
+    chmod((src / "slow" / "ro").c_str(), 0550);
+    struct timespec ts[2] = {{1700000123, 456}, {1700000123, 456}};
+    utimensat(AT_FDCWD, (src / "slow" / "ro").c_str(), ts, 0);
+    auto rules = IgnoreRules::parse_lines({"slow/skip/"});
+    fsops::CloneStats st; fs::path dst = t.path / "dst";
+    fsops::clone_root_contents(src, dst, rules, &st);
+    CHECK_FALSE(fs::exists(dst / ".rewind"));                                   // root .rewind는 항상 제외
+    struct stat sb{};
+    REQUIRE(lstat((dst / "fast" / "deep" / "sock.fifo").c_str(), &sb) == 0);   // 빠른 경로: APFS가 그대로 복제
+    CHECK(S_ISFIFO(sb.st_mode));
+    CHECK_FALSE(fs::exists(dst / "slow" / "pipe.fifo"));                       // 느린 경로: skip+카운트
+    CHECK(st.skipped_special == 1);
+    CHECK(fsops::read_file(dst / "sub" / ".rewind" / "inner.txt") == "sub-inner");  // 중첩 .rewind: 빠른 경로에서 복제
+    CHECK(fsops::read_file(dst / "slow" / ".rewind" / "inner.txt") == "inner");     // 중첩 .rewind: 느린 경로에서도 복제
+    struct stat ro{}; REQUIRE(lstat((dst / "slow" / "ro").c_str(), &ro) == 0);
+    CHECK((ro.st_mode & 0777) == 0550);                                         // 느린 경로 디렉터리 권한
+    CHECK(ro.st_mtimespec.tv_sec == 1700000123);                                // mtime 보존
+    CHECK(ro.st_mtimespec.tv_nsec == 456);
+    char xbuf[8]{}; CHECK(getxattr((dst / "slow" / "ro").c_str(), "user.dirtest", xbuf, sizeof xbuf, 0, 0) == 1);
+    chmod((src / "slow" / "ro").c_str(), 0755);
+    fsops::remove_tree(dst);
+}
+
 TEST_CASE("path normalization and symlink component checks") {
     CHECK(fsops::normalize_rel_path("a/b") == "a/b");
     CHECK(fsops::normalize_rel_path("./a//b/") == "a/b");
