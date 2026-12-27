@@ -61,6 +61,11 @@ HEADER_VERSION="$(sed -n 's/.*kVersion[^"]*"\([^"]*\)".*/\1/p' "${REPO_ROOT}/inc
 [[ "${HEADER_VERSION}" == "${VERSION}" ]] \
   || die "version mismatch: scripts/release.sh has ${VERSION}, include/rewind/version.hpp has ${HEADER_VERSION:-<missing>}"
 
+# Refuse to publish version-named artifacts from a mismatched release tag.
+if [[ -n "${GITHUB_REF_NAME:-}" && "${GITHUB_REF_NAME}" == v* && "${GITHUB_REF_NAME}" != "v${VERSION}" ]]; then
+  die "tag mismatch: GITHUB_REF_NAME is ${GITHUB_REF_NAME}, but scripts/release.sh builds v${VERSION}"
+fi
+
 for tool in cmake lipo shasum tar; do
   command -v "${tool}" >/dev/null 2>&1 || die "required tool not found: ${tool}"
 done
@@ -83,16 +88,16 @@ cmake --build "${BUILD_DIR}" --target rewind --config Release >/dev/null
 BIN="${BUILD_DIR}/rewind"
 [[ -x "${BIN}" ]] || die "built binary not found: ${BIN}"
 
-ARCHS="$(lipo -info "${BIN}")"
-log "${ARCHS}"
-case "${ARCHS}" in
-  *arm64*) ;;
-  *) die "binary is missing the arm64 architecture: ${ARCHS}" ;;
-esac
-case "${ARCHS}" in
-  *x86_64*) ;;
-  *) die "binary is missing the x86_64 architecture: ${ARCHS}" ;;
-esac
+# `lipo -archs` prints only the architecture list (e.g. "x86_64 arm64"), so
+# paths or file names containing an arch name cannot cause a false pass.
+ARCHS="$(lipo -archs "${BIN}")"
+log "lipo -archs: ${ARCHS}"
+for want in arm64 x86_64; do
+  case " ${ARCHS} " in
+    *" ${want} "*) ;;
+    *) die "binary is missing the ${want} architecture (lipo -archs: ${ARCHS})" ;;
+  esac
+done
 
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/rewindfs-release.XXXXXX")"
 cleanup() { rm -rf "${STAGE}"; }

@@ -21,8 +21,8 @@ First public release. macOS 13+ (Ventura or later) on APFS; universal binary (`a
 - `rewind undo` — shorthand for `restore --last` (toggles the previous restore).
 - `rewind run [--rollback] [-m MSG] [--no-snapshot] -- CMD [ARGS...]` — snapshots before running a command, records command/exit code/duration in snapshot metadata, passes the child's exit code through, and restores the snapshot automatically on failure with `--rollback`.
 - `rewind watch [--debounce MS] [--max-wait MS]` — foreground FSEvents watcher that snapshots after changes settle (default 2 s debounce, 30 s max wait) and prints a restore hint when a file is deleted.
-- `rewind gc [--dry-run]` and `rewind forget SNAP` — retention-based cleanup (20 newest, hourly for 24 h, daily for 7 days, pins kept forever), removal of incomplete snapshots and deferred restore trash, and immediate deletion of a snapshot or pin.
-- `.rewindignore` excludes (anchored patterns, `*` within a segment, trailing `/` for directories), applied at snapshot time and honoured by restores (union of current and snapshot rules; full-tree restores preserve nested excluded paths via a staging overlay).
+- `rewind gc [--dry-run]` and `rewind forget SNAP` — retention-based cleanup (20 newest, hourly for 24 h, daily for 7 days, pins kept forever), removal of incomplete snapshots and deferred restore trash, and immediate deletion of a snapshot or pin (pinned snapshots can only be deleted by pin name; deleting them by snapshot id is rejected).
+- `.rewindignore` excludes (anchored patterns, `*` within a segment, trailing `/` for directories), applied at snapshot time and honoured by full-folder restores (union of current and snapshot rules; nested excluded paths are preserved via a staging overlay). `restore --path DIR` ignores `.rewindignore` and replaces the whole directory, moving excluded descendants of the live directory to `.rewind/tmp/trash-*` until `gc`.
 - Single-writer `flock` locking around snapshot/restore/gc operations.
 - `scripts/release.sh` — universal release build, tarball + `.sha256`, rendered Homebrew formula (`packaging/rewindfs.rb.tmpl`).
 - `scripts/install.sh` — checksum-verified one-line installer.
@@ -54,7 +54,7 @@ Measured on Apple M5, 24 GiB RAM, macOS 27.2.1, APFS, Release build (`rewind_ben
 - A nested `.rewind` directory (depth ≥ 1) is treated as ordinary content.
 - ACLs and BSD file flags are not guaranteed to be preserved.
 - Restore moves replaced trees to `.rewind/tmp/trash-*`; space is reclaimed by `rewind gc` (deferred deletion keeps restore fast).
-- Watcher: an edit or `cp -c` to the same file during a snapshot (or within the ~20 ms settle window after it) can be coalesced with clone-source events and dropped; the next change triggers a snapshot.
+- Watcher: the clone-event watermark is a global event id sampled ~20 ms after each auto snapshot finishes (including any automatic GC work), so clone-type changes (`cp -c`, `cp -cR`, Finder duplicate) anywhere in the watched tree during a snapshot plus the settle window are dropped until the next non-clone change triggers a snapshot. `.rewindignore` edits and deleting/renaming the watched root require restarting `watch`.
 - `watch` runs in the foreground only; there is no launchd agent.
 - Quiesce processes that write to the tree before restoring.
 - `undo` / `restore --last` toggle because restores save a `pre-restore` snapshot first.

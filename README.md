@@ -6,7 +6,7 @@
 
 **`rewind` is a single-binary APFS snapshot CLI that turns any folder on macOS into a folder time machine — instant copy-on-write checkpoints via `clonefile`, automatic snapshots when files change, and one-command instant restore.**
 
-Think of it as a folder time machine for the files git does not track: build output, data, configs, half-finished migrations, scripts you just deleted with `rm -rf`. Snapshots cost file data only once (APFS `clonefile` shares blocks copy-on-write); each additional snapshot costs roughly 0.3–0.45 KiB of metadata per file. No daemon, no root, no repository outside the folder.
+Think of it as a folder time machine for the files git does not track: build output, data, configs, half-finished migrations, scripts you just deleted with `rm -rf`. Use cases: undo `rm -rf`, roll back a failed migration, snapshot a folder without git. Snapshots cost file data only once (APFS `clonefile` shares blocks copy-on-write); each additional snapshot costs roughly 0.3–0.45 KiB of metadata per file. No daemon, no root, no repository outside the folder.
 
 ```
 $ rewind run --rollback -- ./migrate.sh        # fails halfway? folder is back to pre-run state
@@ -62,7 +62,7 @@ $ curl -fsSL https://raw.githubusercontent.com/jeonjw85/rewindfs/main/scripts/in
 
 ### Build from source
 
-Requirements: macOS 13+ on APFS, Apple Clang with C++20 support (Xcode 15+ or Command Line Tools), CMake 3.20+. Nothing extra needs to be installed, and there are no third-party runtime dependencies — only macOS system frameworks (the `CoreServices` framework, for FSEvents, linked automatically). Two MIT-licensed headers are vendored under `third_party/`: [nlohmann/json](https://github.com/nlohmann/json) 3.11.3 is compiled into `rewind` for JSON output and snapshot metadata, and [doctest](https://github.com/doctest/doctest) 2.4.11 is used by the tests only.
+Requirements: macOS 13+ on APFS, Apple Clang with C++20 support (Xcode 15+ or Command Line Tools), CMake 3.24+. Nothing extra needs to be installed, and there are no third-party runtime dependencies — only macOS system frameworks (the `CoreServices` framework, for FSEvents, linked automatically). Two MIT-licensed headers are vendored under `third_party/`: [nlohmann/json](https://github.com/nlohmann/json) 3.11.3 is compiled into `rewind` for JSON output and snapshot metadata, and [doctest](https://github.com/doctest/doctest) 2.4.11 is used by the tests only.
 
 ```console
 $ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -163,7 +163,7 @@ rewind [--root DIR] <command> [options]
 | `rewind run [--rollback] [-m MSG] [--no-snapshot] -- CMD [ARGS...]` | Take a `pre-run` snapshot, then run `CMD`. Records command, exit code and duration in the snapshot metadata. With `--rollback`, restores the snapshot automatically if the command exits non-zero or is killed. `--no-snapshot` just runs the command. |
 | `rewind watch [--debounce MS] [--max-wait MS]` | Foreground watcher: takes an `auto` snapshot after changes settle (default debounce 2000 ms, max wait 30000 ms). Prints a restore hint when a file is deleted. |
 | `rewind gc [--dry-run]` | Apply the retention policy configured in `.rewind/config.json`: delete snapshots beyond retention, incomplete snapshots, and `.rewind/tmp/trash-*` left behind by restores. Pinned snapshots are always kept. |
-| `rewind forget SNAP` | Delete one snapshot or pin (by id or pin name) immediately. |
+| `rewind forget SNAP` | Delete one snapshot (by id) or a pin (by pin name) immediately. A pinned snapshot can only be deleted by its pin name; passing its snapshot id is rejected with an error. |
 | `rewind help [command]` | Show usage (`--help` / `-h` work on every command). |
 
 **Global options:** `--root DIR` points at a repository without `cd`-ing into it (may appear anywhere before `--`); `--version` prints `rewind 0.1.0`; `--help` prints usage.
@@ -184,7 +184,7 @@ Errors are printed to stderr; machine-readable output is available via `log --js
 - **One hidden directory per folder.** `rewind init` creates `.rewind/` inside the folder. Everything lives there: `snapshots/<id>/tree` (a clone of the folder contents), `snapshots/<id>/meta.json`, `config.json`, `tmp/`, and a `lock` file. Nothing is stored outside the folder and no root privileges are needed.
 - **Snapshots are directory clones.** A snapshot clones the folder tree with a single `clonefile(2)` call per subtree. APFS shares file data copy-on-write: a snapshot copies no file contents, only metadata (≈0.3–0.45 KiB per file). `rewind snap` on 100,000 files takes well under a second (see [performance](#cost-model--performance)).
 - **Change-triggered, not clock-driven.** `watch` listens with FSEvents and snapshots only after changes settle (default 2 s debounce, 30 s max wait). `run` snapshots right before a command and `restore` snapshots right before restoring. Snapshots taken by the tool's own cloning are filtered out with an event-id watermark so the watcher does not feed on itself.
-- **Excludes.** `.rewindignore` lists paths that are neither snapshotted nor touched by restores. `init` writes a default covering `.git/`, `node_modules/`, `target/`, `build/`, `dist/`, `.cache/`, `__pycache__/`, `.venv/`. Rules are anchored at the repository root, support `*` inside a path segment (and `?`/`[...]` as literals), trailing `/` for directories, and `#` comments; `!` negation and `**` are rejected with an error. The exclude list in effect is stored in each snapshot's metadata, and restores use the union of the snapshot's list and the current one, so excluded paths are never overwritten or deleted. A full-folder restore preserves excluded paths nested inside restored directories by building the new tree in a staging overlay first.
+- **Excludes.** `.rewindignore` lists paths that are not snapshotted and that full-folder restores leave untouched. `init` writes a default covering `.git/`, `node_modules/`, `target/`, `build/`, `dist/`, `.cache/`, `__pycache__/`, `.venv/`. Rules are anchored at the repository root, support `*` inside a path segment (and `?`/`[...]` as literals), trailing `/` for directories, and `#` comments; `!` negation and `**` are rejected with an error. The exclude list in effect is stored in each snapshot's metadata, and full-folder restores use the union of the snapshot's list and the current one, so excluded paths are neither overwritten nor deleted; a full-folder restore preserves excluded paths nested inside restored directories by building the new tree in a staging overlay first. The exception is `restore SNAP --path DIR`: it ignores `.rewindignore` and replaces the whole directory `DIR` with the snapshot's version, so excluded descendants of the live `DIR` (for example `DIR/node_modules/`) are moved with the old directory to `.rewind/tmp/trash-*` and reclaimed only by `rewind gc`.
 - **Restore is a staged swap.** `restore` snapshots the current state (`pre-restore`), clones the target state into `.rewind/tmp/`, swaps entries into place with `rename`, and moves the replaced trees to `.rewind/tmp/trash-*`. The trash is deleted later by `rewind gc` (also run automatically when the snapshot count exceeds the recent-keep limit). That deferred deletion is why restore is fast; it also means disk space is not freed until `gc` runs.
 - **Retention.** `.rewind/config.json` defaults: keep the 20 newest snapshots, the newest snapshot per hour for 24 hours, and the newest snapshot per day for 7 days. Pinned snapshots are kept indefinitely until `forget` or overwritten with `--force`. `gc` decides using snapshot timestamps; a snapshot older than all three windows that is not pinned is deleted.
 - **Concurrency.** Writers take an exclusive `flock` on `.rewind/lock` (readers take a shared lock). A second mutating command waits up to about 2 seconds and then fails with exit code 1 instead of corrupting a snapshot.
@@ -253,9 +253,10 @@ rewindfs is a complement, not a replacement: use git for history you want to sha
 - **ACLs and BSD flags are not guaranteed.** Symlinks, POSIX permissions, xattrs and mtimes are preserved by `clonefile` and covered by tests; ACLs and BSD file flags are not verified in v0.1.
 - **Restore trash needs `gc`.** Replaced trees are moved to `.rewind/tmp/trash-*` and stay there until `rewind gc` (or an automatic GC run when snapshots exceed the recent-keep limit). Restore is fast because deletion is deferred; run `rewind gc` when you want the space back.
 - **Quiesce writers during restore.** Stop processes that read or write the tree before restoring; open file handles keep pointing at the replaced files, and concurrent writes can race the swap.
-- **Watcher edge case.** A user edit — or a `cp -c` clone — to the same file that is being snapshotted (or within the ~20 ms settle window after it) can be coalesced with the clone-source events produced by the snapshot and dropped. The next change to the folder triggers another snapshot; there is no periodic fallback timer.
+- **Watcher can drop clone-type changes during a snapshot.** After each auto snapshot finishes (including any automatic GC work it triggers), `watch` waits a ~20 ms settle window and then records a global event-id watermark (`FSEventsGetCurrentEventId()`); every event with `ItemCloned` and id ≤ watermark is ignored. So **any** clone-type change anywhere in the watched tree — for example `cp -c`, `cp -cR`, or a Finder duplicate — made while an auto snapshot is running (plus the ~20 ms settle window) is silently dropped, even if it is unrelated to the files being snapshotted. It is picked up only when the next non-clone change triggers a snapshot; there is no periodic fallback timer.
+- **Watcher restart cases.** `.rewindignore` edits are not picked up until `watch` is restarted, and deleting or renaming the watched root while `watch` is running is not handled — restart `watch` after either change.
 - **`watch` is foreground only.** No launchd agent or background daemon is installed in v0.1; run `rewind watch` in a terminal, tmux or a login script.
-- **Restore semantics to remember.** `undo` / `restore --last` toggles, because every restore first saves a `pre-restore` snapshot. `restore --path REL` restores a single file or directory subtree. Excluded paths (the union of current and snapshot `.rewindignore`) are never touched. A full-tree restore preserves nested excluded paths via the staging overlay.
+- **Restore semantics to remember.** `undo` / `restore --last` toggles, because every restore first saves a `pre-restore` snapshot. `restore --path REL` restores a single file or directory subtree. A full-folder restore preserves excluded paths (the union of current and snapshot `.rewindignore`), including nested ones, via the staging overlay. `restore --path DIR` is different: it ignores `.rewindignore` and replaces the entire directory `DIR` from the snapshot, so excluded descendants of the live `DIR` (such as `node_modules/`) are moved with the old directory to `.rewind/tmp/trash-*` and reclaimed by `rewind gc`.
 - **Exclude syntax is small on purpose.** `.rewindignore` rules are anchored at the folder root and support `*` within a path segment and a trailing `/` for directories. `!` negation and `**` are rejected; `?` and `[` are literal characters.
 - **Single-writer lock.** Mutating commands that arrive while another mutating command is running wait about 2 seconds and then fail with exit code 1.
 - **Not localised yet.** A few status messages are still Korean-only (for example the `되돌리려면: …` hint printed by `run` and `watch`).
@@ -272,7 +273,7 @@ rewindfs is a complement, not a replacement: use git for history you want to sha
 
 ## Development
 
-Build, test, benchmark and sanitize with generator-agnostic CMake commands (works with the default Makefiles generator, `-G Ninja`, or `-G Xcode`):
+Build, test, benchmark and sanitize with generator-agnostic CMake commands (works with the default Makefiles generator or `-G Ninja`):
 
 ```console
 # Debug build + test suite
@@ -297,7 +298,9 @@ $ REWIND_BIN=build/rewind scripts/demo.sh
 $ REWIND_REPO_SLUG=jeonjw85/rewindfs scripts/release.sh
 ```
 
-CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs four jobs on `macos-latest`: Debug tests, ASan/UBSan tests, a universal binary build, and the benchmark gate. Releases ([`.github/workflows/release.yml`](.github/workflows/release.yml)) run on `v*` tags: they call `scripts/release.sh` and publish `dist/*` with `gh release create "$GITHUB_REF_NAME" dist/* --generate-notes`.
+(The binary paths above assume a single-config generator such as Makefiles or Ninja; with `-G Xcode`, which is multi-config, they live under `build-release/Release/`, `build/Release/`, etc.)
+
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs four jobs on `macos-latest`: Debug tests, ASan/UBSan tests, a universal binary build (which also runs the x86_64 test slice under Rosetta when available), and the benchmark gate. Releases ([`.github/workflows/release.yml`](.github/workflows/release.yml)) run on `v*` tags: they call `scripts/release.sh` and publish `dist/*` with `gh release create "$GITHUB_REF_NAME" dist/* --generate-notes`.
 
 Repository layout:
 
@@ -332,5 +335,5 @@ MIT © rewindfs contributors. See [`LICENSE`](LICENSE).
 - **명령**: `init`, `snap`, `log`, `diff`, `restore`, `undo`, `run`, `watch`, `gc`, `forget`, `help`. 전역 옵션 `--root DIR`, `--version`, `--help`. 종료 코드는 0(성공), 1(런타임 오류), 2(사용법 오류), `run`은 자식 종료 코드를 그대로 반환합니다.
 - **비용 모델**: 파일 데이터는 CoW로 공유되어 무료에 가깝지만, 스냅샷마다 파일당 약 **0.3–0.45 KiB**의 메타데이터가 붙습니다(실측 0.23–0.30 KiB/file). 1MB 파일을 덮어쓰면 약 1MB(1,024–1,028 KiB)가 추가됩니다. `.rewindignore` 제외, 변경 시에만 찍는 `watch`, 보존 정책(최근 20개 + 24시간 시간별 + 7일 일별, 핀은 영구 보존), `gc`로 비용을 억제하세요.
 - **성능** (Apple M5, macOS 27.2.1, Release): 10,000파일 스냅샷 66–70ms·전체 복원 185–187ms / 100,000파일 스냅샷 748–763ms·전체 복원 1,964–2,023ms. 1MB 파일 200개(200MB) 스냅샷 22–25ms. 회귀 게이트 4개 모두 통과.
-- **한계**: macOS APFS 전용(v0.2에서 Linux `FICLONE`+inotify 예정), 하드링크는 별도 파일로 풀림, 쓰는 중인 파일은 torn state로 찍힐 수 있음, 스냅샷이 폴더 안(`.rewind/`)에 있어 백업 용도가 아님, ACL/BSD flags 보장 안 함, 복원 시 교체된 트리는 `.rewind/tmp/trash-*`에 남아 `rewind gc`가 회수, 복원 중에는 쓰는 프로세스를 멈춰야 함, `watch`는 포그라운드 전용(launchd 에이전트 없음), 스냅샷 중 같은 파일 편집은 이벤트 병합으로 누락될 수 있음(다음 변경 때 스냅샷), 일부 상태 메시지는 아직 한국어 전용.
+- **한계**: macOS APFS 전용(v0.2에서 Linux `FICLONE`+inotify 예정), 하드링크는 별도 파일로 풀림, 쓰는 중인 파일은 torn state로 찍힐 수 있음, 스냅샷이 폴더 안(`.rewind/`)에 있어 백업 용도가 아님, ACL/BSD flags 보장 안 함, 복원 시 교체된 트리는 `.rewind/tmp/trash-*`에 남아 `rewind gc`가 회수, 복원 중에는 쓰는 프로세스를 멈춰야 함, `watch`는 포그라운드 전용(launchd 에이전트 없음), `auto` 스냅샷 중(자동 GC 포함)과 직후 ~20 ms 사이에 감시 트리 어디서든 발생한 클론형 변경(`cp -c`, `cp -cR`, Finder 복제)은 워터마크로 누락될 수 있음(다음 비클론 변경 때 스냅샷), `.rewindignore` 변경·감시 루트 삭제/이름변경은 `watch` 재시작 필요, `--path DIR` 복원은 제외 하위 경로까지 디렉터리째 교체(이전 디렉터리는 `trash-*`로 이동, `gc`가 회수), 일부 상태 메시지는 아직 한국어 전용.
 - **더 보기**: [CHANGELOG.md](CHANGELOG.md), [LICENSE](LICENSE) (MIT), [docs](docs).
