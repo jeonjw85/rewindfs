@@ -4,6 +4,8 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platform: macOS 13+](https://img.shields.io/badge/platform-macOS%2013%2B%20(APFS)-lightgrey)
 
+**한국어 문서: [README.ko.md](README.ko.md)**
+
 **`rewind` is a single-binary APFS snapshot CLI that turns any folder on macOS into a folder time machine — instant copy-on-write checkpoints via `clonefile`, automatic snapshots when files change, and one-command instant restore.**
 
 Think of it as a folder time machine for the files git does not track: build output, data, configs, half-finished migrations, scripts you just deleted with `rm -rf`. Use cases: undo `rm -rf`, roll back a failed migration, snapshot a folder without git. Snapshots cost file data only once (APFS `clonefile` shares blocks copy-on-write); each additional snapshot costs roughly 0.3–0.45 KiB of metadata per file. No daemon, no root, no repository outside the folder.
@@ -319,21 +321,3 @@ The design spec and implementation plan live in [``]() and [``]().
 ## License
 
 MIT © rewindfs contributors. See [`LICENSE`](LICENSE).
-
----
-
-## 한국어 요약
-
-**rewindfs**는 macOS APFS의 copy-on-write 클론(`clonefile`)으로 폴더의 체크포인트를 만들고, 변경이 있을 때만 또는 사고 직전에 자동으로 찍어 두었다가 명령 한 줄로 되돌리는 단일 바이너리 CLI(`rewind`)입니다. git이 추적하지 않는 파일과 폴더도 그대로 보호합니다.
-
-- **설치**: `brew install jeonjw85/tap/rewindfs` 또는 `curl -fsSL https://raw.githubusercontent.com/jeonjw85/rewindfs/main/scripts/install.sh | bash` (체크섬 검증 후 `/usr/local/bin`, 쓰기 불가 시 `~/.local/bin`). 소스 빌드는 `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build`.
-- **30초 데모**: `REWIND_BIN=build/rewind scripts/demo.sh`
-  - 실패한 마이그레이션: `rewind init .` → `rewind run --rollback -- ./migrate.sh` (실패 시 자동 복원, 종료 코드는 자식 코드 전달)
-  - 삭제한 폴더 복구: `rewind snap --pin stable` → `rm -rf src` → `rewind restore stable --path src`
-  - 자동 스냅샷: `rewind watch` (변경이 멈추면 스냅샷, 기본 디바운스 2초·최대 대기 30초)
-  - 되돌리기: `rewind restore --last` 또는 `rewind undo` (복원 전 `pre-restore` 스냅샷을 먼저 찍으므로 토글처럼 동작)
-- **명령**: `init`, `snap`, `log`, `diff`, `restore`, `undo`, `run`, `watch`, `gc`, `forget`, `help`. 전역 옵션 `--root DIR`, `--version`, `--help`. 종료 코드는 0(성공), 1(런타임 오류), 2(사용법 오류), `run`은 자식 종료 코드를 그대로 반환합니다.
-- **비용 모델**: 파일 데이터는 CoW로 공유되어 무료에 가깝지만, 스냅샷마다 파일당 약 **0.3–0.45 KiB**의 메타데이터가 붙습니다(실측 0.23–0.30 KiB/file). 1MB 파일을 덮어쓰면 약 1MB(1,024–1,028 KiB)가 추가됩니다. `.rewindignore` 제외, 변경 시에만 찍는 `watch`, 보존 정책(최근 20개 + 24시간 시간별 + 7일 일별, 핀은 영구 보존), `gc`로 비용을 억제하세요.
-- **성능** (Apple M5, macOS 27.2.1, Release): 10,000파일 스냅샷 66–70ms·전체 복원 185–187ms / 100,000파일 스냅샷 748–763ms·전체 복원 1,964–2,023ms. 1MB 파일 200개(200MB) 스냅샷 22–25ms. 회귀 게이트 4개 모두 통과.
-- **한계**: macOS APFS 전용(v0.2에서 Linux `FICLONE`+inotify 예정), 하드링크는 별도 파일로 풀림, 쓰는 중인 파일은 torn state로 찍힐 수 있음, 스냅샷이 폴더 안(`.rewind/`)에 있어 백업 용도가 아님, ACL/BSD flags 보장 안 함, 복원 시 교체된 트리는 `.rewind/tmp/trash-*`에 남아 `rewind gc`가 회수, 복원 중에는 쓰는 프로세스를 멈춰야 함, `watch`는 포그라운드 전용(launchd 에이전트 없음), `auto` 스냅샷 중(자동 GC 포함)과 직후 ~20 ms 사이에 감시 트리 어디서든 발생한 클론형 변경(`cp -c`, `cp -cR`, Finder 복제)은 워터마크로 누락될 수 있음(다음 비클론 변경 때 스냅샷), `.rewindignore` 변경·감시 루트 삭제/이름변경은 `watch` 재시작 필요, `--path DIR` 복원은 제외 하위 경로까지 디렉터리째 교체(이전 디렉터리는 `trash-*`로 이동, `gc`가 회수), 일부 상태 메시지는 아직 한국어 전용.
-- **더 보기**: [CHANGELOG.md](CHANGELOG.md), [LICENSE](LICENSE) (MIT), [docs](docs).
