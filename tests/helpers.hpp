@@ -1,5 +1,10 @@
 #pragma once
 
+// Test helpers in this header live in the global namespace so tests can use
+// them unqualified (e.g. `TempDir t;` or `run_cli(...)`) with or without a
+// `using namespace rewindfs;`. This rule applies to all helpers added here
+// (TempDir now; CliResult/run_cli/BackgroundProc/etc. in later tasks).
+
 #include <cstdlib>
 #include <filesystem>
 #include <stdexcept>
@@ -7,8 +12,6 @@
 #include <vector>
 
 #include <unistd.h>
-
-namespace rewindfs::test {
 
 // Creates a unique temporary directory under $TMPDIR (falling back to /tmp)
 // and removes it recursively on destruction.
@@ -39,5 +42,3 @@ struct TempDir {
     TempDir(const TempDir&) = delete;
     TempDir& operator=(const TempDir&) = delete;
 };
-
-}  // namespace rewindfs::test
