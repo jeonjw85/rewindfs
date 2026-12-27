@@ -22,6 +22,11 @@ else()
   function(rewind_embed_manifest target)
   endfunction()
   set(REWIND_WARN_FLAGS -Wall -Wextra -Wpedantic -Werror)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # GCC treats omitted fields in C++20 designated initializers as a warning;
+    # they are intentional (remaining members use their default initializers).
+    list(APPEND REWIND_WARN_FLAGS -Wno-missing-field-initializers)
+  endif()
 endif()
 
 enable_testing()
