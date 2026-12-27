@@ -20,6 +20,7 @@ set(REWIND_CORE_SOURCES
   src/fsops.cpp
   src/store.cpp
   src/run.cpp
+  src/watch.cpp
   src/diff.cpp
   src/cli.cpp
 )
@@ -51,6 +52,7 @@ add_executable(rewind_tests
   tests/test_restore.cpp
   tests/test_integration.cpp
   tests/test_run.cpp
+  tests/test_watch.cpp
 )
 target_link_libraries(rewind_tests PRIVATE rewindcore)
 target_compile_definitions(rewind_tests PRIVATE REWIND_BIN_PATH="$<TARGET_FILE:rewind>")

@@ -17,6 +17,7 @@
 #include <rewind/store.hpp>
 #include <rewind/types.hpp>
 #include <rewind/version.hpp>
+#include <rewind/watch.hpp>
 
 namespace rewindfs::cli {
 namespace {
@@ -42,6 +43,7 @@ void print_usage(std::ostream& os) {
        << "  restore (SNAP | --last) [--path REL] [--dry-run]  restore files from a snapshot\n"
        << "  undo                                   restore the latest snapshot (same as restore --last)\n"
        << "  run [--rollback] [-m MSG] [--no-snapshot] -- CMD [ARGS...]  snapshot, then run a command\n"
+       << "  watch [--debounce MS] [--max-wait MS]  watch for changes and snapshot automatically\n"
        << "  help [command]                         show this help\n"
        << "\n"
        << "global options:\n"
@@ -52,7 +54,8 @@ void print_usage(std::ostream& os) {
 
 bool is_known_command(const std::string& name) {
     return name == "init" || name == "snap" || name == "log" || name == "diff" || name == "gc" ||
-           name == "forget" || name == "restore" || name == "undo" || name == "run" || name == "help";
+           name == "forget" || name == "restore" || name == "undo" || name == "run" || name == "watch" ||
+           name == "help";
 }
 
 bool is_option_token(const std::string& token) {
@@ -70,15 +73,19 @@ std::string take_value(const std::vector<std::string>& args, size_t& i, const st
     return value;
 }
 
-int parse_count(const std::string& text) {
+int parse_non_negative_int(const std::string& text, const std::string& option) {
     long long value = 0;
     const char* first = text.data();
     const char* last = first + text.size();
     const auto [ptr, ec] = std::from_chars(first, last, value);
     if (ec != std::errc{} || ptr != last || value < 0 || value > std::numeric_limits<int>::max()) {
-        throw UsageError("-n 값이 올바르지 않습니다: " + text);
+        throw UsageError(option + " 값이 올바르지 않습니다: " + text);
     }
     return static_cast<int>(value);
+}
+
+int parse_count(const std::string& text) {
+    return parse_non_negative_int(text, "-n");
 }
 
 std::optional<std::string> read_gitignore_contents(const fs::path& dir) {
@@ -579,6 +586,41 @@ int cmd_run(const std::vector<std::string>& args, std::optional<fs::path>& root_
     return result.exit_code;
 }
 
+int cmd_watch(const std::vector<std::string>& args, std::optional<fs::path>& root_flag) {
+    watch::WatchOptions opts;
+    bool options_ended = false;
+    for (size_t i = 0; i < args.size();) {
+        const std::string token = args[i];
+        if (!options_ended && token == "--") {
+            options_ended = true;
+            ++i;
+            continue;
+        }
+        if (!options_ended && is_option_token(token)) {
+            if (token == "--help" || token == "-h") {
+                throw HelpRequested{};
+            }
+            if (token == "--root") {
+                root_flag = fs::path(take_value(args, i, token));
+                continue;
+            }
+            if (token == "--debounce") {
+                opts.debounce_ms = parse_non_negative_int(take_value(args, i, token), token);
+                continue;
+            }
+            if (token == "--max-wait") {
+                opts.max_wait_ms = parse_non_negative_int(take_value(args, i, token), token);
+                continue;
+            }
+            throw UsageError("알 수 없는 옵션: " + token);
+        }
+        throw UsageError("예상치 않은 인자입니다: " + token);
+    }
+
+    const store::Root root = store::resolve_root(root_flag);
+    return watch::run_watch(root, opts);
+}
+
 int cmd_help(const std::vector<std::string>& args) {
     std::optional<std::string> topic;
     bool options_ended = false;
@@ -676,6 +718,9 @@ int run_impl(int argc, char** argv) {
     }
     if (command == "run") {
         return cmd_run(rest, root_flag);
+    }
+    if (command == "watch") {
+        return cmd_watch(rest, root_flag);
     }
     if (command == "help") {
         return cmd_help(rest);
