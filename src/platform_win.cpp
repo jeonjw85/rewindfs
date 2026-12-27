@@ -3,8 +3,12 @@
 // cluster-aligned files (4 KiB multiples) and fall back to a byte copy for
 // everything else. Plain NTFS does not support block cloning, so init's
 // clone_supported() probe fails there and points users at ReFS / Dev Drive.
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
 #endif
