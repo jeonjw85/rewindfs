@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
+Windows support (ReFS) and a platform boundary for copy-on-write snapshot backends.
+
+### Added
+
+- Windows backend for `rewindfs::platform`: ReFS block cloning (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`) for files whose size is a multiple of 4 KiB, byte-copy fallback for smaller or unaligned files, recursive directory cloning with symlink support, `MoveFileExW`-based atomic writes and renames, `LockFileEx` locking, `GetDiskFreeSpaceExW` free-space queries, Windows temp directories. `init` probes the volume and refuses plain NTFS with a message pointing at ReFS / Dev Drive.
+- Windows watcher (`ReadDirectoryChangesW` + debounce) for `rewind watch`, including deletion hints and graceful Ctrl+C / Ctrl+Break shutdown. Clone-source watermark filtering is macOS-only; Windows copies/clones do not modify source files.
+- Windows `rewind run` via `CreateProcessW`: argument quoting per MSVC rules, std-handle inheritance, Ctrl+C mapped to exit code 130, same snapshot/meta/rollback behavior as macOS.
+- Windows test helpers (`run_cli` / `spawn_cli` / `pump` / `stop_cli`) and `tests/test_windows.cpp` (filtered clone, restore, `run --rollback`, gc, forget).
+- `windows` CI job: builds with MSVC (`/W4 /utf-8 /permissive- /WX`) and runs the test suite with its temp directory on a ReFS VHD.
+- `--check-ci` benchmark gate set (relaxed limits for shared CI runners); `--check` stays the local 5× DoD gate.
+- `platform::FileLock`, `platform::free_bytes`, `platform::make_temp_dir`, `platform::set_mode`; store, diff and bench now use the platform boundary instead of POSIX APIs.
+
+### Changed
+
+- `fsops::clonefile_supported` renamed to `fsops::clone_supported` (platform-neutral probe); `atomic_write_file` takes an `unsigned` mode.
+- `src/watch.cpp` split into `watch_common.cpp` (debounce), `watch_mac.cpp` (FSEvents) and `watch_win.cpp` (ReadDirectoryChangesW).
+
+### Limitations (Windows)
+
+- Requires a ReFS volume (Dev Drive or ReFS-formatted volume); plain NTFS is rejected by `init`.
+- Files smaller than or unaligned to 4 KiB are copied rather than block-cloned, so snapshots of many small files are slower and cost more space than on APFS.
+- Open file handles block directory renames on Windows: stop writers before restoring.
+- Windows binaries are built from source only (no release artifact/installer yet); the POSIX-only test suites (fsops, store, run) are compiled only on macOS/Unix for now.
+
 ## [0.1.0] - 2026-12-27
 
 First public release. macOS 13+ (Ventura or later) on APFS; universal binary (`arm64` + `x86_64`).
@@ -60,5 +86,6 @@ Measured on Apple M5, 24 GiB RAM, macOS 27.2.1, APFS, Release build (`rewind_ben
 - `undo` / `restore --last` toggle because restores save a `pre-restore` snapshot first.
 - Some status messages are Korean-only.
 
-[Unreleased]: https://github.com/jeonjw85/rewindfs/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/jeonjw85/rewindfs/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/jeonjw85/rewindfs/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jeonjw85/rewindfs/releases/tag/v0.1.0

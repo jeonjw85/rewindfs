@@ -6,13 +6,13 @@
 #   scripts/install.sh [--help]
 #
 # Environment overrides:
-#   REWIND_VERSION      Release version to install (default: 0.1.0).
+#   REWIND_VERSION      Release version to install (default: 0.2.0).
 #   REWIND_INSTALL_DIR  Target directory (default: /usr/local/bin, falling back
 #                       to $HOME/.local/bin when the directory is not writable).
 set -euo pipefail
 
 REPO_SLUG="jeonjw85/rewindfs"
-VERSION="${REWIND_VERSION:-0.1.0}"
+VERSION="${REWIND_VERSION:-0.2.0}"
 DEFAULT_INSTALL_DIR="/usr/local/bin"
 FALLBACK_INSTALL_DIR="${HOME}/.local/bin"
 
@@ -24,7 +24,7 @@ Usage:
   scripts/install.sh [--help]
 
 Environment:
-  REWIND_VERSION      Release version to install (default: 0.1.0)
+  REWIND_VERSION      Release version to install (default: 0.2.0)
   REWIND_INSTALL_DIR  Directory to install into
                       (default: /usr/local/bin, falls back to ~/.local/bin
                       when not writable)

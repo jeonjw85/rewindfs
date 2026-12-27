@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/jeonjw85/rewindfs/actions/workflows/ci.yml/badge.svg)](https://github.com/jeonjw85/rewindfs/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Platform: macOS 13+](https://img.shields.io/badge/platform-macOS%2013%2B%20(APFS)-lightgrey)
+![Platform: macOS 13+ / Windows (ReFS)](https://img.shields.io/badge/platform-macOS%2013%2B%20(APFS)%20%7C%20Windows%20(ReFS)-lightgrey)
 ![Made with C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)
 
 [English](README.md) · [한국어](README.ko.md)
@@ -39,11 +39,11 @@ $ curl -fsSL https://raw.githubusercontent.com/jeonjw85/rewindfs/main/scripts/in
 
 - 릴리스 tarball과 `.sha256`을 받아 `shasum -a 256 -c`로 검증한 뒤 `rewind` 설치
 - 기본 설치 위치 `/usr/local/bin`, 쓰기 권한 없으면 `~/.local/bin`
-- 환경변수 `REWIND_VERSION`(기본 `0.1.0`), `REWIND_INSTALL_DIR`
+- 환경변수 `REWIND_VERSION`(기본 `0.2.0`), `REWIND_INSTALL_DIR`
 
 ### 소스 빌드
 
-필요한 것: macOS 13+ / APFS, C++20 지원 Apple Clang, CMake 3.24+
+필요한 것: macOS 13+ / APFS(C++20 지원 Apple Clang), 또는 Windows 10/11 + ReFS 볼륨(Dev Drive 등, MSVC C++20 빌드 도구), CMake 3.24+
 
 ```console
 $ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -163,7 +163,10 @@ APFS 클론이 아껴 주는 건 파일 데이터이고, 파일마다 메타데�
 
 ## 한계
 
-- macOS 13+ / APFS 전용, 리눅스는 v0.2 예정
+- macOS 13+ / APFS 또는 Windows 10/11 + ReFS 전용, 일반 NTFS는 `init`이 거부, 리눅스는 로드맵 예정
+- Windows는 4KB 배수 파일만 블록 클론, 작은 파일·비정렬 파일은 복사 fallback이라 파일 수 많은 폴더에서 스냅샷 비용 증가, Windows 릴리스 바이너리·설치 프로그램은 아직 없음(소스 빌드)
+- Windows에서는 폴더 안 파일이 하나라도 열려 있으면 디렉터리 rename 실패, 복원 전 쓰는 프로세스 정지 필수
+- Windows `watch`는 `ReadDirectoryChangesW` 기반(클론 원본 이벤트 워터마크 없음), 포그라운드 전용
 - `.rewind/`가 폴더 안에 있어 백업은 아님, 디스크 장애나 폴더 삭제 시 스냅샷도 같이 사라짐
 - 하드링크는 별도 파일로 풀림(`nlink = 1`)
 - 쓰는 중인 파일은 torn state로 찍힐 수 있음, 일관성이 필요하면 쓰는 프로세스 정지
