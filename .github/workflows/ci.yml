@@ -85,3 +85,27 @@ jobs:
           $env:TEMP = 'R:\temp'
           $env:TMP = 'R:\temp'
           ctest --test-dir build -C Release --output-on-failure
+
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create XFS loop volume for the test temp directory
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xfsprogs
+          truncate -s 4G /tmp/rewind-ci.img
+          sudo mkfs.xfs -q -f /tmp/rewind-ci.img
+          sudo mkdir -p /mnt/rewindci/tmp
+          sudo mount -o loop /tmp/rewind-ci.img /mnt/rewindci
+          sudo chown "$(id -u):$(id -g)" /mnt/rewindci /mnt/rewindci/tmp
+          df -hT /mnt/rewindci
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+      - name: Build
+        run: cmake --build build
+      - name: Test on XFS temp volume
+        env:
+          TMPDIR: /mnt/rewindci/tmp
+        run: ctest --test-dir build --output-on-failure

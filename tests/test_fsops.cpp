@@ -14,13 +14,45 @@
 using namespace rewindfs;
 namespace fs = std::filesystem;
 
+static long long mtime_sec(const struct stat& st) {
+#ifdef __APPLE__
+    return st.st_mtimespec.tv_sec;
+#else
+    return st.st_mtim.tv_sec;
+#endif
+}
+
+static long long mtime_nsec(const struct stat& st) {
+#ifdef __APPLE__
+    return st.st_mtimespec.tv_nsec;
+#else
+    return st.st_mtim.tv_nsec;
+#endif
+}
+
+static int set_test_xattr(const char* path, const char* name, const char* value, size_t size) {
+#ifdef __APPLE__
+    return setxattr(path, name, value, size, 0, 0);
+#else
+    return setxattr(path, name, value, size, 0);
+#endif
+}
+
+static ssize_t get_test_xattr(const char* path, const char* name, char* value, size_t size) {
+#ifdef __APPLE__
+    return getxattr(path, name, value, size, 0, 0);
+#else
+    return getxattr(path, name, value, size);
+#endif
+}
+
 TEST_CASE("clone preserves content, mode, mtime, xattr, symlink; flattens hardlinks") {
     TempDir t; fs::path src = t.path / "src"; fs::create_directories(src / "sub");
     fs::path f = src / "sub" / "a.txt"; { std::ofstream(f) << "hello"; }
     fs::create_directories(src / "ro"); { std::ofstream(src / "ro" / "b.txt") << "b"; }
     chmod((src / "ro").c_str(), 0555);
     chmod(f.c_str(), 0750);
-    setxattr(f.c_str(), "user.rewindtest", "hello", 5, 0, 0);
+    set_test_xattr(f.c_str(), "user.rewindtest", "hello", 5);
     fs::create_symlink("sub/a.txt", src / "link");
     fs::create_hard_link(f, src / "hard.txt");
     struct timespec ts[2] = {{1700000000, 123}, {1700000000, 456}};
@@ -32,9 +64,9 @@ TEST_CASE("clone preserves content, mode, mtime, xattr, symlink; flattens hardli
     CHECK(fsops::read_file(dst / "sub" / "a.txt") == "hello");
     struct stat a{}, sa{}; REQUIRE(lstat(f.c_str(), &sa) == 0); REQUIRE(lstat((dst / "sub" / "a.txt").c_str(), &a) == 0);
     CHECK((a.st_mode & 0777) == 0750);
-    CHECK(sa.st_mtimespec.tv_sec == a.st_mtimespec.tv_sec);
-    CHECK(sa.st_mtimespec.tv_nsec == a.st_mtimespec.tv_nsec);
-    char xbuf[16]{}; CHECK(getxattr((dst / "sub" / "a.txt").c_str(), "user.rewindtest", xbuf, sizeof xbuf, 0, 0) == 5);
+    CHECK(mtime_sec(sa) == mtime_sec(a));
+    CHECK(mtime_nsec(sa) == mtime_nsec(a));
+    char xbuf[16]{}; CHECK(get_test_xattr((dst / "sub" / "a.txt").c_str(), "user.rewindtest", xbuf, sizeof xbuf) == 5);
     char linkbuf[64]{}; REQUIRE(lstat((dst / "link").c_str(), &a) == 0); CHECK(S_ISLNK(a.st_mode));
     CHECK(readlink((dst / "link").c_str(), linkbuf, sizeof linkbuf) == 9); CHECK(std::string(linkbuf) == "sub/a.txt");
     struct stat h{}; REQUIRE(lstat((dst / "hard.txt").c_str(), &h) == 0);
@@ -91,7 +123,7 @@ TEST_CASE("nested special files and .rewind in fast/slow paths; slow-path dir me
     REQUIRE(mkfifo((src / "fast" / "deep" / "sock.fifo").c_str(), 0600) == 0);   // 빠른 경로 서브트리 안
     REQUIRE(mkfifo((src / "slow" / "pipe.fifo").c_str(), 0600) == 0);            // 느린 경로 안
     fs::create_directories(src / "slow" / "ro"); { std::ofstream(src / "slow" / "ro" / "f.txt") << "f"; }
-    setxattr((src / "slow" / "ro").c_str(), "user.dirtest", "v", 1, 0, 0);
+    set_test_xattr((src / "slow" / "ro").c_str(), "user.dirtest", "v", 1);
     chmod((src / "slow" / "ro").c_str(), 0550);
     struct timespec ts[2] = {{1700000123, 456}, {1700000123, 456}};
     utimensat(AT_FDCWD, (src / "slow" / "ro").c_str(), ts, 0);
@@ -108,9 +140,9 @@ TEST_CASE("nested special files and .rewind in fast/slow paths; slow-path dir me
     CHECK(fsops::read_file(dst / "slow" / ".rewind" / "inner.txt") == "inner");     // 중첩 .rewind: 느린 경로에서도 복제
     struct stat ro{}; REQUIRE(lstat((dst / "slow" / "ro").c_str(), &ro) == 0);
     CHECK((ro.st_mode & 0777) == 0550);                                         // 느린 경로 디렉터리 권한
-    CHECK(ro.st_mtimespec.tv_sec == 1700000123);                                // mtime 보존
-    CHECK(ro.st_mtimespec.tv_nsec == 456);
-    char xbuf[8]{}; CHECK(getxattr((dst / "slow" / "ro").c_str(), "user.dirtest", xbuf, sizeof xbuf, 0, 0) == 1);
+    CHECK(mtime_sec(ro) == 1700000123);                                // mtime 보존
+    CHECK(mtime_nsec(ro) == 456);
+    char xbuf[8]{}; CHECK(get_test_xattr((dst / "slow" / "ro").c_str(), "user.dirtest", xbuf, sizeof xbuf) == 1);
     chmod((src / "slow" / "ro").c_str(), 0755);
     fsops::remove_tree(dst);
 }

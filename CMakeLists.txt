@@ -41,6 +41,8 @@ if(APPLE)
   list(APPEND REWIND_CORE_SOURCES src/platform_macos.cpp src/watch_mac.cpp)
 elseif(WIN32)
   list(APPEND REWIND_CORE_SOURCES src/platform_win.cpp src/watch_win.cpp)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  list(APPEND REWIND_CORE_SOURCES src/platform_linux.cpp src/watch_linux.cpp)
 else()
   message(FATAL_ERROR "No platform backend for this OS yet")
 endif()
@@ -76,6 +78,7 @@ add_executable(rewind_tests
   tests/test_run.cpp
   tests/test_watch.cpp
   tests/test_windows.cpp
+  tests/test_linux.cpp
 )
 rewind_embed_manifest(rewind_tests)
 target_link_libraries(rewind_tests PRIVATE rewindcore)
