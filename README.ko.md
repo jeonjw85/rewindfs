@@ -159,6 +159,7 @@ APFS 클론이 아껴 주는 건 파일 데이터이고, 파일마다 메타데�
 
 - 전체 복원 시간은 `pre-restore` 스냅샷 + 스테이징 + 스왑 포함, 바뀐 트리 삭제는 `gc`로 미룸
 - 5× 회귀 게이트 4개 모두 통과: snap 10k ≤750 ms / restore 10k ≤1,750 ms / snap 100k ≤5,000 ms / restore 100k ≤12,500 ms
+- CI는 공유 러너 편차를 감안한 `--check-ci` 게이트 사용: snap 10k ≤5초 / restore 10k ≤10초 / snap 100k ≤20초 / restore 100k ≤30초
 
 ## 한계
 

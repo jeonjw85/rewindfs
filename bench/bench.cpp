@@ -1,8 +1,9 @@
 // Benchmark harness for rewindfs: snapshot, diff and full-tree restore timings
 // plus APFS free-space deltas on three generated trees.
 //
-// Usage: rewind_bench [--check]
-//   --check  apply 5x regression gates to snap/restore on the 10k and 100k trees.
+// Usage: rewind_bench [--check | --check-ci]
+//   --check     apply 5x DoD regression gates to snap/restore on the 10k and 100k trees.
+//   --check-ci  apply relaxed gates for shared/virtualized CI runners (same checks, wider limits).
 
 #include <rewind/diff.hpp>
 #include <rewind/fsops.hpp>
@@ -281,12 +282,16 @@ struct Gate {
 
 int main(int argc, char** argv) {
     bool check = false;
+    bool check_ci = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--check") == 0) {
             check = true;
+        } else if (std::strcmp(argv[i], "--check-ci") == 0) {
+            check = true;
+            check_ci = true;
         } else {
             std::fprintf(stderr, "rewind_bench: unknown argument: %s\n", argv[i]);
-            std::fprintf(stderr, "usage: rewind_bench [--check]\n");
+            std::fprintf(stderr, "usage: rewind_bench [--check | --check-ci]\n");
             return 1;
         }
     }
@@ -326,14 +331,15 @@ int main(int argc, char** argv) {
             std::vector<Gate> gates;
             for (const Result& r : results) {
                 if (r.name == "10k-files") {
-                    gates.push_back({"snap_10k", r.snap_ms, 750.0});
-                    gates.push_back({"restore_10k", r.restore_ms, 1750.0});
+                    gates.push_back({"snap_10k", r.snap_ms, check_ci ? 5000.0 : 750.0});
+                    gates.push_back({"restore_10k", r.restore_ms, check_ci ? 10000.0 : 1750.0});
                 } else if (r.name == "100k-files") {
-                    gates.push_back({"snap_100k", r.snap_ms, 5000.0});
-                    gates.push_back({"restore_100k", r.restore_ms, 12500.0});
+                    gates.push_back({"snap_100k", r.snap_ms, check_ci ? 20000.0 : 5000.0});
+                    gates.push_back({"restore_100k", r.restore_ms, check_ci ? 30000.0 : 12500.0});
                 }
             }
-            std::printf("\nregression gates (5x DoD targets):\n");
+            std::printf(check_ci ? "\nCI regression gates (relaxed for shared runners):\n"
+                                 : "\nregression gates (5x DoD targets):\n");
             bool failed = false;
             for (const Gate& g : gates) {
                 const bool ok = g.value_ms <= g.limit_ms;

@@ -236,6 +236,8 @@ Apple M5, 24 GiB RAM, macOS 27.2.1, APFS (Release build, two runs of `./build-re
 | `snap_100k` | ≤ 5,000 ms | 748–763 ms |
 | `restore_100k` | ≤ 12,500 ms | 1,964–2,023 ms |
 
+CI runs the benchmark with `--check-ci`, a relaxed gate set for shared runners (snap 10k ≤ 5 s, restore 10k ≤ 10 s, snap 100k ≤ 20 s, restore 100k ≤ 30 s); `--check` remains the local 5× gate.
+
 Absolute space deltas on a shared APFS volume are noisy; the per-file ratios above are stable to about ±0.02 KiB. Re-run `rewind_bench` on your own machine for local numbers.
 
 ## Comparison
