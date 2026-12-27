@@ -97,9 +97,10 @@ jobs:
           sudo apt-get install -y -qq xfsprogs
           truncate -s 4G /tmp/rewind-ci.img
           sudo mkfs.xfs -q -f /tmp/rewind-ci.img
-          sudo mkdir -p /mnt/rewindci/tmp
+          sudo mkdir -p /mnt/rewindci
           sudo mount -o loop /tmp/rewind-ci.img /mnt/rewindci
-          sudo chown "$(id -u):$(id -g)" /mnt/rewindci /mnt/rewindci/tmp
+          sudo chown "$(id -u):$(id -g)" /mnt/rewindci
+          mkdir -p /mnt/rewindci/tmp
           df -hT /mnt/rewindci
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
