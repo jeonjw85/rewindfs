@@ -15,9 +15,15 @@ using json = nlohmann::json;
 std::tm utc_tm(int64_t unix_seconds) {
     std::time_t t = static_cast<std::time_t>(unix_seconds);
     std::tm tm{};
+#ifdef _WIN32
+    if (gmtime_s(&tm, &t) != 0) {
+        throw Error("timestamp out of range: " + std::to_string(unix_seconds));
+    }
+#else
     if (gmtime_r(&t, &tm) == nullptr) {
         throw Error("timestamp out of range: " + std::to_string(unix_seconds));
     }
+#endif
     return tm;
 }
 
@@ -356,7 +362,11 @@ std::optional<SnapshotId> parse_snapshot_id(const std::string& id) {
     tm.tm_sec = num(13, 2);
     tm.tm_isdst = 0;
 
+#ifdef _WIN32
+    std::time_t t = _mkgmtime(&tm);
+#else
     std::time_t t = timegm(&tm);
+#endif
     if (t == static_cast<std::time_t>(-1)) {
         return std::nullopt;
     }

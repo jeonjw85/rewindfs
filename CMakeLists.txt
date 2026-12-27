@@ -13,6 +13,7 @@ endif()
 
 if(MSVC)
   set(REWIND_WARN_FLAGS /W4 /utf-8 /permissive- /WX)
+  add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
 else()
   set(REWIND_WARN_FLAGS -Wall -Wextra -Wpedantic -Werror)
 endif()
