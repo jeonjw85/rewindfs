@@ -48,3 +48,31 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "${{ github.ref_name }}" "rewindfs-${{ github.ref_name }}-windows-x64.zip" --clobber
+
+  linux:
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build rewind (Release, x64)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target rewind
+
+      - name: Package Linux tarball
+        run: |
+          mkdir -p stage/rewind
+          cp build/rewind stage/rewind/rewind
+          chmod 755 stage/rewind/rewind
+          TAR_NAME="rewindfs-${GITHUB_REF_NAME}-linux-x64.tar.gz"
+          tar -C stage -czf "${TAR_NAME}" rewind
+          sha256sum "${TAR_NAME}" > "${TAR_NAME}.sha256"
+          cat "${TAR_NAME}.sha256"
+
+      - name: Upload Linux tarball to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAR_NAME="rewindfs-${GITHUB_REF_NAME}-linux-x64.tar.gz"
+          gh release upload "${GITHUB_REF_NAME}" "${TAR_NAME}" "${TAR_NAME}.sha256" --clobber

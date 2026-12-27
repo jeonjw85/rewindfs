@@ -80,6 +80,18 @@ TEST_CASE("watch snapshots on change, ignores excluded and .rewind, emits deleti
     { std::ofstream(t.path / "node_modules" / "x.js") << "x"; }
     sleep_ms(800); pump(proc); CHECK(auto_ids(t.path).size() == n1);             // 제외 경로 무시
 
+    // A newly created subdirectory is watched too: a later write inside it must trigger a snapshot.
+    fs::create_directories(t.path / "newdir");
+    wait_until([&] { return auto_ids(t.path).size() > n1; }, 5000);
+    REQUIRE(auto_ids(t.path).size() > n1);
+    n1 = auto_ids(t.path).size();
+    { std::ofstream(t.path / "newdir" / "x.txt") << "x"; }
+    wait_until([&] { return auto_ids(t.path).size() > n1; }, 5000);
+    auto ids_newdir = auto_ids(t.path);
+    REQUIRE(ids_newdir.size() > n1);
+    CHECK(fs::exists(t.path / ".rewind" / "snapshots" / ids_newdir[0] / "tree" / "newdir" / "x.txt"));
+    n1 = ids_newdir.size();
+
 #ifdef __APPLE__
     // 사용자 cp -c (clonefile)는 watermark 이후 id의 ItemCloned 이벤트로 감지되어야 한다.
     run_copy_clone(t.path / "a.txt", t.path / "a-clone.txt");

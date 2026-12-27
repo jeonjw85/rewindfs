@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
+Linux support (`FICLONE` reflinks + `inotify`).
+
+### Added
+
+- Linux backend for `rewindfs::platform`: per-file `FICLONE` reflinks for all file sizes (no 4 KiB alignment restriction; smaller and unaligned files clone natively, with a byte-copy fallback), recursive directory cloning, explicit metadata copy (mode, xattrs, atime/mtime) after each clone, FIFO recreation, symlink preservation, `flock` locking, `statvfs` free-space queries, atomic writes/renames and temp directories. `init` probes the volume and refuses filesystems without reflink support (such as ext4) with a message pointing at btrfs/XFS.
+- Linux watcher (`inotify` + debounce) for `rewind watch`: recursive per-directory watches with dynamic add/remove on directory create/delete/rename, queue overflow treated as dirty, graceful SIGINT/SIGTERM shutdown and deletion hints. `FICLONE` does not modify source files, so no clone-source watermark filter is needed.
+- `tests/test_linux.cpp` (small/unaligned `FICLONE` and non-reflink rejection), portable fsops test helpers for Linux stat/xattr APIs, and a watcher test that verifies a newly created subdirectory is watched.
+- `linux` CI job: builds with GCC and runs the full suite with `TMPDIR` on an XFS loop volume.
+- Linux x64 release artifact `rewindfs-<tag>-linux-x64.tar.gz` (and `.sha256`) uploaded by the release workflow; `scripts/install.sh` now supports Linux x64 as well as macOS.
+
+### Limitations (Linux)
+
+- Requires a reflink-capable filesystem such as XFS or btrfs; ext4 is rejected by `init`.
+- `FICLONE` is per file and has no directory clone, so snapshot time scales with file count; metadata is copied explicitly after cloning.
+- `watch` uses one inotify watch per directory and is bounded by `/proc/sys/fs/inotify/max_user_watches`.
+- FIFOs are recreated; sockets and device nodes are skipped.
+
 ## [0.2.1] - 2026-12-28
 
 Review fixes for the Windows backend.
@@ -101,7 +120,8 @@ Measured on Apple M5, 24 GiB RAM, macOS 27.2.1, APFS, Release build (`rewind_ben
 - `undo` / `restore --last` toggle because restores save a `pre-restore` snapshot first.
 - Some status messages are Korean-only.
 
-[Unreleased]: https://github.com/jeonjw85/rewindfs/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/jeonjw85/rewindfs/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/jeonjw85/rewindfs/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/jeonjw85/rewindfs/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/jeonjw85/rewindfs/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jeonjw85/rewindfs/releases/tag/v0.1.0

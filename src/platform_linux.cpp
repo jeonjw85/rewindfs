@@ -64,7 +64,10 @@ int clone_regular_native(const fs::path& src, const fs::path& dst, bool* unsuppo
         ::close(s);
         return err;
     }
-    const int rc = ::ioctl(d, FICLONE, s);
+    int rc = 0;
+    do {
+        rc = ::ioctl(d, FICLONE, s);
+    } while (rc != 0 && errno == EINTR);
     const int err = rc == 0 ? 0 : errno;
     ::close(d);
     ::close(s);

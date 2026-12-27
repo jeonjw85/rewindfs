@@ -31,7 +31,7 @@ struct HelpRequested {};
 void print_usage(std::ostream& os) {
     os << "usage: rewind [--root DIR] <command> [options]\n"
        << "\n"
-       << "APFS snapshot checkpoints for your folder.\n"
+       << "copy-on-write snapshot checkpoints for your folder.\n"
        << "\n"
        << "commands:\n"
        << "  init [DIR] [--force] [--no-gitignore]  initialize a repository and take the first snapshot\n"
