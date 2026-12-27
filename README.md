@@ -1,12 +1,21 @@
+<div align="center">
+
 # rewindfs
+
+**A folder time machine for the files git does not track.**
 
 [![CI](https://github.com/jeonjw85/rewindfs/actions/workflows/ci.yml/badge.svg)](https://github.com/jeonjw85/rewindfs/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platform: macOS 13+](https://img.shields.io/badge/platform-macOS%2013%2B%20(APFS)-lightgrey)
+![Made with C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)
 
-**한국어 문서: [README.ko.md](README.ko.md)**
+[English](README.md) · [한국어](README.ko.md)
 
-**`rewind` is a single-binary APFS snapshot CLI that turns any folder on macOS into a folder time machine — instant copy-on-write checkpoints via `clonefile`, automatic snapshots when files change, and one-command instant restore.**
+</div>
+
+---
+
+`rewind` is a single-binary APFS snapshot CLI for macOS: instant copy-on-write checkpoints via `clonefile`, automatic snapshots when files change, and one-command restore.
 
 Think of it as a folder time machine for the files git does not track: build output, data, configs, half-finished migrations, scripts you just deleted with `rm -rf`. Use cases: undo `rm -rf`, roll back a failed migration, snapshot a folder without git. Snapshots cost file data only once (APFS `clonefile` shares blocks copy-on-write); each additional snapshot costs roughly 0.3–0.45 KiB of metadata per file. No daemon, no root, no repository outside the folder.
 

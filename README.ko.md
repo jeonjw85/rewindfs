@@ -1,6 +1,19 @@
+<div align="center">
+
 # rewindfs
 
-[English README](README.md)
+**git이 추적하지 않는 파일을 위한 폴더 타임머신**
+
+[![CI](https://github.com/jeonjw85/rewindfs/actions/workflows/ci.yml/badge.svg)](https://github.com/jeonjw85/rewindfs/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Platform: macOS 13+](https://img.shields.io/badge/platform-macOS%2013%2B%20(APFS)-lightgrey)
+![Made with C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)
+
+[English](README.md) · [한국어](README.ko.md)
+
+</div>
+
+---
 
 macOS APFS의 copy-on-write 클론(`clonefile`)으로 폴더 체크포인트를 찍어 두고, 명령 한 줄로 되돌리는 CLI 도구 `rewind`
 
