@@ -16,6 +16,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -885,7 +886,7 @@ RestoreResult restore_snapshot_locked(const Root& root, const RestoreOptions& op
         overlay_excluded_into_stage(root.path, stage_dir, union_rules);
         fsops::test_crash_point("after_stage");
 
-        std::vector<std::string> names;
+        std::vector<std::string> staged_list;
         {
             std::error_code ec;
             fs::directory_iterator it(stage_dir, ec);
@@ -897,9 +898,10 @@ RestoreResult restore_snapshot_locked(const Root& root, const RestoreOptions& op
                 if (ec) {
                     throw Error(ec.message() + " — " + stage_dir.string());
                 }
-                names.push_back(it->path().filename().string());
+                staged_list.push_back(it->path().filename().string());
             }
         }
+        std::vector<std::string> live_list;
         {
             std::error_code ec;
             fs::directory_iterator it(root.path, ec);
@@ -911,39 +913,85 @@ RestoreResult restore_snapshot_locked(const Root& root, const RestoreOptions& op
                 if (ec) {
                     throw Error(ec.message() + " — " + root.path.string());
                 }
-                const fs::path entry_path = it->path();
-                const std::string name = entry_path.filename().string();
+                const std::string name = it->path().filename().string();
                 if (name == ".rewind") {
                     continue;
                 }
-                std::error_code sec;
-                const fs::file_status st = fs::symlink_status(entry_path, sec);
-                if (sec) {
-                    throw Error(sec.message() + " — " + entry_path.string());
-                }
-                if (union_rules.is_excluded(name, fs::is_directory(st))) {
-                    continue;
-                }
-                names.push_back(name);
+                // Excluded live entries are overlaid into stage_dir below, so they
+                // pair with their staged copy and are never live-only deletions.
+                live_list.push_back(name);
             }
         }
-        std::sort(names.begin(), names.end());
-        names.erase(std::unique(names.begin(), names.end()), names.end());
 
-        for (const std::string& name : names) {
-            const fs::path staged = stage_dir / name;
-            const fs::path live = root.path / name;
-            const bool has_staged = entry_exists(staged);
-            const bool has_live = entry_exists(live);
-            if (has_staged && has_live) {
+        // Pair staged entries with live entries. Exact names are matched first,
+        // then remaining names are matched case-insensitively (ASCII fold) so a
+        // case-only rename (e.g. Foo.txt -> foo.txt) is one swap instead of two
+        // operations that would move the restored entry back to trash on
+        // case-insensitive volumes (Windows, default APFS).
+        auto fold_ascii = [](const std::string& in) {
+            std::string out = in;
+            for (char& c : out) {
+                if (c >= 'A' && c <= 'Z') {
+                    c = static_cast<char>(c - 'A' + 'a');
+                }
+            }
+            return out;
+        };
+        std::unordered_map<std::string, size_t> live_exact;
+        std::unordered_map<std::string, std::vector<size_t>> live_folded;
+        for (size_t i = 0; i < live_list.size(); ++i) {
+            live_exact.emplace(live_list[i], i);
+            live_folded[fold_ascii(live_list[i])].push_back(i);
+        }
+        std::vector<bool> live_used(live_list.size(), false);
+        struct SwapOp {
+            std::string staged_name;  // empty for a live-only entry (move to trash)
+            std::string live_name;    // empty when there is no live counterpart
+        };
+        std::vector<SwapOp> ops;
+        std::vector<std::string> pending_case;
+        for (const std::string& sname : staged_list) {
+            auto exact = live_exact.find(sname);
+            if (exact != live_exact.end() && !live_used[exact->second]) {
+                live_used[exact->second] = true;
+                ops.push_back({sname, sname});
+            } else {
+                pending_case.push_back(sname);
+            }
+        }
+        for (const std::string& sname : pending_case) {
+            auto candidates = live_folded.find(fold_ascii(sname));
+            bool matched = false;
+            if (candidates != live_folded.end()) {
+                for (size_t idx : candidates->second) {
+                    if (!live_used[idx]) {
+                        live_used[idx] = true;
+                        ops.push_back({sname, live_list[idx]});
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if (!matched) {
+                ops.push_back({sname, std::string()});
+            }
+        }
+        for (size_t i = 0; i < live_list.size(); ++i) {
+            if (!live_used[i]) {
+                ops.push_back({std::string(), live_list[i]});
+            }
+        }
+
+        for (const SwapOp& op : ops) {
+            if (!op.staged_name.empty() && !op.live_name.empty()) {
                 ensure_dir(trash_dir);
-                fsops::rename_path(live, trash_dir / name);
-                fsops::rename_path(staged, live);
-            } else if (has_staged) {
-                fsops::rename_path(staged, live);
-            } else if (has_live) {
+                fsops::rename_path(root.path / op.live_name, trash_dir / op.live_name);
+                fsops::rename_path(stage_dir / op.staged_name, root.path / op.staged_name);
+            } else if (!op.staged_name.empty()) {
+                fsops::rename_path(stage_dir / op.staged_name, root.path / op.staged_name);
+            } else if (!op.live_name.empty()) {
                 ensure_dir(trash_dir);
-                fsops::rename_path(live, trash_dir / name);
+                fsops::rename_path(root.path / op.live_name, trash_dir / op.live_name);
             }
             ++done;
             fsops::test_crash_point("mid_swap:" + std::to_string(done));

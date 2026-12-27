@@ -39,7 +39,7 @@ $ curl -fsSL https://raw.githubusercontent.com/jeonjw85/rewindfs/main/scripts/in
 
 - 릴리스 tarball과 `.sha256`을 받아 `shasum -a 256 -c`로 검증한 뒤 `rewind` 설치
 - 기본 설치 위치 `/usr/local/bin`, 쓰기 권한 없으면 `~/.local/bin`
-- 환경변수 `REWIND_VERSION`(기본 `0.2.0`), `REWIND_INSTALL_DIR`
+- 환경변수 `REWIND_VERSION`(기본 `0.2.1`), `REWIND_INSTALL_DIR`
 
 ### 소스 빌드
 

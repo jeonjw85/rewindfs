@@ -34,6 +34,17 @@ void clone_directory(const std::filesystem::path& src, const std::filesystem::pa
 void copy_xattrs(const std::filesystem::path& src, const std::filesystem::path& dst);
 void copy_directory_metadata(const std::filesystem::path& src, const std::filesystem::path& dst);
 
+// True when p is a symbolic link, or (on Windows) a symlink/junction reparse
+// point. Never follows the link.
+bool is_link_like(const std::filesystem::path& path);
+
+// Clone a link-like entry itself (symlink or junction), preserving its target.
+// dst must not exist. Never follows the link.
+void clone_link(const std::filesystem::path& src, const std::filesystem::path& dst);
+
+// Flush file data to disk (fsync / FlushFileBuffers). Best-effort.
+void sync_file(const std::filesystem::path& path);
+
 void create_directory(const std::filesystem::path& path, unsigned mode);
 void create_symlink(const std::filesystem::path& target, const std::filesystem::path& link,
                     bool target_is_dir = false);

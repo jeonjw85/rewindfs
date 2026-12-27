@@ -41,11 +41,11 @@ void clone_dir_contents(const fs::path& src_dir, const fs::path& dst_dir, const 
         if (status_ec) {
             throw_ec(entry.path(), status_ec);
         }
-        const bool is_dir = fs::is_directory(status);
-        const bool is_regular = fs::is_regular_file(status);
-        const bool is_symlink = fs::is_symlink(status);
+        const bool is_link = platform::is_link_like(entry.path());
+        const bool is_dir = !is_link && fs::is_directory(status);
+        const bool is_regular = !is_link && fs::is_regular_file(status);
         if (!rules.is_excluded(child_rel, is_dir)) {
-            if (!is_dir && !is_regular && !is_symlink) {
+            if (!is_dir && !is_regular && !is_link) {
                 if (stats != nullptr) {
                     stats->skipped_special += 1;
                 }
@@ -82,7 +82,7 @@ void remove_tree_impl(const fs::path& p) {
         }
         throw_ec(p, ec);
     }
-    if (!fs::is_directory(st)) {
+    if (!fs::is_directory(st) || platform::is_link_like(p)) {
         fs::remove(p, ec);
         if (ec && ec != std::errc::no_such_file_or_directory) {
             throw_ec(p, ec);
@@ -115,18 +115,14 @@ void remove_tree_impl(const fs::path& p) {
 }  // namespace
 
 void clone_entry(const fs::path& src, const fs::path& dst) {
+    if (platform::is_link_like(src)) {
+        platform::clone_link(src, dst);
+        return;
+    }
     std::error_code ec;
     const fs::file_status st = fs::symlink_status(src, ec);
     if (ec) {
         throw_ec(src, ec);
-    }
-    if (fs::is_symlink(st)) {
-        const fs::path target = fs::read_symlink(src, ec);
-        if (ec) {
-            throw_ec(src, ec);
-        }
-        platform::create_symlink(target, dst);
-        return;
     }
     if (fs::is_directory(st)) {
         platform::clone_directory(src, dst);
@@ -191,24 +187,41 @@ void remove_tree(const fs::path& p) {
 }
 
 std::string normalize_rel_path(const std::string& rel) {
-    if (rel.empty() || rel.front() == '/') {
+#ifdef _WIN32
+    // Windows treats both '/' and '\\' as separators. Normalize to '/' and
+    // reject drive-qualified, UNC and root-relative spellings so `root / rel`
+    // can never escape the repository.
+    std::string normalized = rel;
+    for (char& c : normalized) {
+        if (c == '\\') {
+            c = '/';
+        }
+    }
+    if (normalized.empty() || normalized.front() == '/' || normalized.find(':') != std::string::npos) {
         throw Error("--path는 root 기준 상대 경로여야 합니다: " + rel);
     }
+    const std::string& src = normalized;
+#else
+    const std::string& src = rel;
+    if (src.empty() || src.front() == '/') {
+        throw Error("--path는 root 기준 상대 경로여야 합니다: " + rel);
+    }
+#endif
     std::vector<std::string> segments;
     size_t start = 0;
-    while (start <= rel.size()) {
-        size_t slash = rel.find('/', start);
+    while (start <= src.size()) {
+        size_t slash = src.find('/', start);
         if (slash == std::string::npos) {
-            slash = rel.size();
+            slash = src.size();
         }
-        const std::string seg = rel.substr(start, slash - start);
+        const std::string seg = src.substr(start, slash - start);
         if (seg == "..") {
             throw Error("--path는 root 기준 상대 경로여야 합니다: " + rel);
         }
         if (!seg.empty() && seg != ".") {
             segments.push_back(seg);
         }
-        if (slash == rel.size()) {
+        if (slash == src.size()) {
             break;
         }
         start = slash + 1;
@@ -252,12 +265,7 @@ bool has_symlink_component(const fs::path& root, const std::string& rel) {
     fs::path current = root;
     for (size_t i = 0; i + 1 < segments.size(); ++i) {
         current /= segments[i];
-        std::error_code ec;
-        const fs::file_status st = fs::symlink_status(current, ec);
-        if (ec) {
-            return false;
-        }
-        if (fs::is_symlink(st)) {
+        if (platform::is_link_like(current)) {
             return true;
         }
     }

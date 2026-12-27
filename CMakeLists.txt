@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(rewindfs VERSION 0.2.0 LANGUAGES CXX)
+project(rewindfs VERSION 0.2.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,7 +14,13 @@ endif()
 if(MSVC)
   set(REWIND_WARN_FLAGS /W4 /utf-8 /permissive- /WX)
   add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+  # UTF-8 process code page (argv, std::filesystem narrow paths, console output).
+  function(rewind_embed_manifest target)
+    target_link_options(${target} PRIVATE "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/src/windows.manifest")
+  endfunction()
 else()
+  function(rewind_embed_manifest target)
+  endfunction()
   set(REWIND_WARN_FLAGS -Wall -Wextra -Wpedantic -Werror)
 endif()
 
@@ -48,10 +54,12 @@ if(APPLE)
 endif()
 
 add_executable(rewind src/main.cpp)
+rewind_embed_manifest(rewind)
 target_link_libraries(rewind PRIVATE rewindcore)
 install(TARGETS rewind RUNTIME DESTINATION bin)
 
 add_executable(rewind_bench bench/bench.cpp)
+rewind_embed_manifest(rewind_bench)
 target_link_libraries(rewind_bench PRIVATE rewindcore)
 target_compile_options(rewind_bench PRIVATE ${REWIND_WARN_FLAGS})
 
@@ -69,6 +77,7 @@ add_executable(rewind_tests
   tests/test_watch.cpp
   tests/test_windows.cpp
 )
+rewind_embed_manifest(rewind_tests)
 target_link_libraries(rewind_tests PRIVATE rewindcore)
 if(NOT WIN32)
   target_compile_definitions(rewind_tests PRIVATE REWIND_BIN_PATH="$<TARGET_FILE:rewind>")

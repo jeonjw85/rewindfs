@@ -25,6 +25,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -121,20 +122,71 @@ DWORD clone_regular_native(const fs::path& src, const fs::path& dst, uint64_t si
         return 0;
     }
     DeleteFileW(dst.c_str());
-    if (err == ERROR_NOT_SUPPORTED || err == ERROR_INVALID_FUNCTION || err == ERROR_INVALID_PARAMETER) {
+    if (err == ERROR_NOT_SUPPORTED || err == ERROR_INVALID_FUNCTION) {
         *unsupported = true;
     }
     return err;
 }
 
 void apply_file_metadata(const fs::path& dst, const WIN32_FILE_ATTRIBUTE_DATA& fad) {
+    // FILE_FLAG_BACKUP_SEMANTICS lets CreateFileW open directories as well as files.
     HANDLE h = CreateFileW(dst.c_str(), FILE_WRITE_ATTRIBUTES, kShareAll, nullptr, OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h != INVALID_HANDLE_VALUE) {
-        SetFileTime(h, &fad.ftCreationTime, &fad.ftLastAccessTime, &fad.ftLastWriteTime);
-        CloseHandle(h);
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        throw_win(dst);
     }
-    SetFileAttributesW(dst.c_str(), fad.dwFileAttributes);
+    const BOOL time_ok = SetFileTime(h, &fad.ftCreationTime, &fad.ftLastAccessTime, &fad.ftLastWriteTime);
+    const DWORD time_err = time_ok ? 0 : GetLastError();
+    CloseHandle(h);
+    if (!time_ok) {
+        throw_win(dst, time_err);
+    }
+    const DWORD mask = ~(static_cast<DWORD>(FILE_ATTRIBUTE_DIRECTORY) | static_cast<DWORD>(FILE_ATTRIBUTE_REPARSE_POINT));
+    if (!SetFileAttributesW(dst.c_str(), fad.dwFileAttributes & mask)) {
+        throw_win(dst);
+    }
+}
+
+// MoveFileExW(REPLACE_EXISTING) fails when the destination is a read-only file;
+// clear the read-only bit for regular files and restore it if the move fails.
+bool move_replace(const fs::path& from, const fs::path& to, DWORD* err_out) {
+    const DWORD to_attrs = GetFileAttributesW(to.c_str());
+    const bool had_readonly = to_attrs != INVALID_FILE_ATTRIBUTES &&
+                              (to_attrs & FILE_ATTRIBUTE_READONLY) != 0 &&
+                              (to_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    if (had_readonly) {
+        SetFileAttributesW(to.c_str(), to_attrs & ~FILE_ATTRIBUTE_READONLY);
+    }
+    if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        return true;
+    }
+    const DWORD err = GetLastError();
+    if (had_readonly) {
+        SetFileAttributesW(to.c_str(), to_attrs);
+    }
+    if (err_out != nullptr) {
+        *err_out = err;
+    }
+    return false;
+}
+
+bool read_reparse_buffer(const fs::path& src, std::vector<BYTE>& buf, DWORD& tag) {
+    HANDLE h = CreateFileW(src.c_str(), GENERIC_READ, kShareAll, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    buf.resize(16 * 1024);
+    DWORD bytes = 0;
+    const BOOL ok = DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, nullptr, 0, buf.data(),
+                                    static_cast<DWORD>(buf.size()), &bytes, nullptr);
+    CloseHandle(h);
+    if (!ok || bytes < sizeof(DWORD)) {
+        return false;
+    }
+    buf.resize(bytes);
+    tag = *reinterpret_cast<const DWORD*>(buf.data());
+    return true;
 }
 
 void clone_directory_impl(const fs::path& src, const fs::path& dst) {
@@ -153,18 +205,8 @@ void clone_directory_impl(const fs::path& src, const fs::path& dst) {
         if (sec) {
             throw_ec(sp, sec);
         }
-        if (fs::is_symlink(st)) {
-            bool target_is_dir = false;
-            std::error_code fec;
-            const fs::file_status followed = fs::status(sp, fec);
-            if (!fec && fs::is_directory(followed)) {
-                target_is_dir = true;
-            }
-            const fs::path target = fs::read_symlink(sp, ec);
-            if (ec) {
-                throw_ec(sp, ec);
-            }
-            create_symlink(target, dp, target_is_dir);
+        if (is_link_like(sp)) {
+            clone_link(sp, dp);
         } else if (fs::is_directory(st)) {
             clone_directory_impl(sp, dp);
             copy_xattrs(sp, dp);
@@ -277,6 +319,91 @@ void copy_directory_metadata(const fs::path& src, const fs::path& dst) {
     apply_file_metadata(dst, fad);
 }
 
+bool is_link_like(const fs::path& path) {
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+        return false;
+    }
+    std::vector<BYTE> buf;
+    DWORD tag = 0;
+    if (!read_reparse_buffer(path, buf, tag)) {
+        return false;
+    }
+    return tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT;
+}
+
+void clone_link(const fs::path& src, const fs::path& dst) {
+    std::vector<BYTE> buf;
+    DWORD tag = 0;
+    if (!read_reparse_buffer(src, buf, tag)) {
+        throw_win(src);
+    }
+    if (tag == IO_REPARSE_TAG_SYMLINK) {
+        const auto* rdb = reinterpret_cast<const REPARSE_DATA_BUFFER*>(buf.data());
+        const auto& sym = rdb->SymbolicLinkReparseBuffer;
+        const wchar_t* base = reinterpret_cast<const wchar_t*>(
+            buf.data() + offsetof(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer));
+        std::wstring target;
+        if (sym.PrintNameLength > 0) {
+            target.assign(base + sym.PrintNameOffset / sizeof(WCHAR), sym.PrintNameLength / sizeof(WCHAR));
+        } else {
+            target.assign(base + sym.SubstituteNameOffset / sizeof(WCHAR),
+                          sym.SubstituteNameLength / sizeof(WCHAR));
+            if (target.rfind(L"\\??\\", 0) == 0) {
+                target.erase(0, 4);
+            }
+        }
+        const DWORD attrs = GetFileAttributesW(src.c_str());
+        const bool is_dir = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        DWORD flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE | (is_dir ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0);
+        if (!CreateSymbolicLinkW(dst.c_str(), target.c_str(), flags)) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_INVALID_PARAMETER) {
+                const DWORD legacy = is_dir ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0;
+                if (!CreateSymbolicLinkW(dst.c_str(), target.c_str(), legacy)) {
+                    throw_win(dst);
+                }
+            } else {
+                throw_win(dst, err);
+            }
+        }
+        return;
+    }
+    if (tag == IO_REPARSE_TAG_MOUNT_POINT) {
+        if (!CreateDirectoryW(dst.c_str(), nullptr)) {
+            throw_win(dst);
+        }
+        HANDLE hd = CreateFileW(dst.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (hd == INVALID_HANDLE_VALUE) {
+            const DWORD err = GetLastError();
+            RemoveDirectoryW(dst.c_str());
+            throw_win(dst, err);
+        }
+        DWORD bytes = 0;
+        const BOOL ok = DeviceIoControl(hd, FSCTL_SET_REPARSE_POINT, buf.data(), static_cast<DWORD>(buf.size()),
+                                        nullptr, 0, &bytes, nullptr);
+        const DWORD err = ok ? 0 : GetLastError();
+        CloseHandle(hd);
+        if (!ok) {
+            RemoveDirectoryW(dst.c_str());
+            throw_win(dst, err);
+        }
+        return;
+    }
+    throw Error("지원하지 않는 reparse point입니다 — " + src.string());
+}
+
+void sync_file(const fs::path& path) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, kShareAll, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                           nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    FlushFileBuffers(h);
+    CloseHandle(h);
+}
+
 void create_directory(const fs::path& path, unsigned /*mode*/) {
     if (!CreateDirectoryW(path.c_str(), nullptr)) {
         throw_win(path);
@@ -354,22 +481,19 @@ void atomic_write_file(const fs::path& path, const std::string& content, unsigne
         DeleteFileW(tmp.c_str());
         throw_win(path, err);
     }
-    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        const DWORD move_err = GetLastError();
+    DWORD move_err = 0;
+    if (!move_replace(tmp, path, &move_err)) {
         DeleteFileW(tmp.c_str());
         throw_win(path, move_err);
     }
 }
 
 void rename_path(const fs::path& from, const fs::path& to) {
-    if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    DWORD err = 0;
+    if (move_replace(from, to, &err)) {
         return;
     }
-    const DWORD first = GetLastError();
-    if (MoveFileExW(from.c_str(), to.c_str(), 0)) {
-        return;
-    }
-    throw Error(win_error_message(first) + " — " + from.string() + " -> " + to.string());
+    throw Error(win_error_message(err) + " — " + from.string() + " -> " + to.string());
 }
 
 struct FileLock::Impl {

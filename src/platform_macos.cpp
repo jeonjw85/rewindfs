@@ -60,9 +60,7 @@ void recursive_clone_directory(const fs::path& src, const fs::path& dst) {
         const fs::file_status st = it->symlink_status(sec);
         if (sec) throw_ec(sp, sec);
         if (fs::is_symlink(st)) {
-            const fs::path target = fs::read_symlink(sp, ec);
-            if (ec) throw_ec(sp, ec);
-            rewindfs::platform::create_symlink(target, dp);
+            rewindfs::platform::clone_link(sp, dp);
         } else if (fs::is_directory(st)) {
             recursive_clone_directory(sp, dp);
             rewindfs::platform::copy_xattrs(sp, dp);
@@ -206,6 +204,46 @@ void copy_directory_metadata(const fs::path& src, const fs::path& dst) {
     if (::utimensat(AT_FDCWD, dst.c_str(), times, AT_SYMLINK_NOFOLLOW) != 0) {
         throw_errno(dst);
     }
+}
+
+bool is_link_like(const fs::path& path) {
+    struct stat st {};
+    if (::lstat(path.c_str(), &st) != 0) {
+        return false;
+    }
+    return S_ISLNK(st.st_mode);
+}
+
+void clone_link(const fs::path& src, const fs::path& dst) {
+    struct stat st {};
+    if (::lstat(src.c_str(), &st) != 0) {
+        throw_errno(src);
+    }
+    std::vector<char> buf(static_cast<size_t>(st.st_size > 0 ? st.st_size : 255) + 1);
+    std::string target;
+    while (true) {
+        const ssize_t n = ::readlink(src.c_str(), buf.data(), buf.size());
+        if (n < 0) {
+            throw_errno(src);
+        }
+        if (static_cast<size_t>(n) < buf.size()) {
+            target.assign(buf.data(), static_cast<size_t>(n));
+            break;
+        }
+        buf.resize(buf.size() * 2);
+    }
+    if (::symlink(target.c_str(), dst.c_str()) != 0) {
+        throw_errno(dst);
+    }
+}
+
+void sync_file(const fs::path& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        return;
+    }
+    ::fsync(fd);
+    ::close(fd);
 }
 
 void create_directory(const fs::path& path, unsigned mode) {

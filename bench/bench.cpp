@@ -128,6 +128,8 @@ void overwrite_file(const fs::path& path, size_t fsize, uint64_t seed) {
     std::vector<char> buf(fsize);
     fill_deterministic(buf, seed);
     write_all(path, buf.data(), fsize);
+    // Make the new block allocation observable to free-space measurement.
+    rewindfs::platform::sync_file(path);
 }
 
 struct Scenario {

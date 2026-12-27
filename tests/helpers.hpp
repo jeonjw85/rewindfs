@@ -199,22 +199,29 @@ inline BackgroundProc spawn_cli_impl(const std::vector<std::string>& args, const
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
     si.hStdOutput = out_w;
     si.hStdError = err_w;
+    const HANDLE std_in = GetStdHandle(STD_INPUT_HANDLE);
+    if (std_in != nullptr && std_in != INVALID_HANDLE_VALUE) {
+        SetHandleInformation(std_in, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    }
     PROCESS_INFORMATION pi{};
     DWORD flags = new_group ? CREATE_NEW_PROCESS_GROUP : 0;
     BOOL ok = FALSE;
+    DWORD proc_err = 0;
     {
         EnvRestore restore(env);
         const std::wstring wcwd = cwd.wstring();
         ok = CreateProcessW(nullptr, cmdbuf.data(), nullptr, nullptr, TRUE, flags, nullptr,
                             wcwd.empty() ? nullptr : wcwd.c_str(), &si, &pi);
+        if (!ok) {
+            proc_err = GetLastError();
+        }
     }
     CloseHandle(out_w);
     CloseHandle(err_w);
     if (!ok) {
-        const DWORD err = GetLastError();
         CloseHandle(out_r);
         CloseHandle(err_r);
-        throw std::runtime_error("spawn_cli: CreateProcessW failed: " + std::to_string(err));
+        throw std::runtime_error("spawn_cli: CreateProcessW failed: " + std::to_string(proc_err));
     }
     CloseHandle(pi.hThread);
     BackgroundProc proc;

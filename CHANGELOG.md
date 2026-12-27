@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-28
+
+Review fixes for the Windows backend.
+
+### Fixed
+
+- Windows `--path` validation normalizes `\\` to `/` and rejects drive-qualified, UNC, root-relative and `.rewind` spellings, so a restore path cannot escape the repository.
+- Full-folder restore pairs case-variant names (e.g. `Report.txt` vs `report.txt`) as one swap on case-insensitive volumes instead of moving the restored entry back to trash.
+- Windows junctions and directory symlinks are detected as links everywhere (path safety, snapshot clone, restore, removal). Links are preserved via reparse-point copy, directory symlinks keep `SYMBOLIC_LINK_FLAG_DIRECTORY`, and `has_symlink_component` rejects linked ancestors including junctions.
+- Windows directory metadata (timestamps/attributes) is applied with `FILE_FLAG_BACKUP_SEMANTICS` and checked results; read-only destination files can be replaced by `restore`, `restore --path` and atomic writes.
+- Windows watcher uses overlapped `ReadDirectoryChangesW` with event-based shutdown (no cancel-before-issue hang), a process-lifetime stop flag, and treats buffer-overflow (`bytes == 0`) notifications as dirty instead of dropping them.
+- UTF-8 process code page manifest on Windows (`activeCodePage=UTF-8`, `longPathAware`) so Korean/non-ASCII arguments, paths, messages and JSON roundtrip correctly.
+- Benchmark overwrite-space measurement flushes again (`platform::sync_file`); clone fallback no longer treats `ERROR_INVALID_PARAMETER` as unsupported.
+- Tests: Windows regression tests for path traversal, case-only restore, junctions, directory symlinks, Unicode CLI roundtrip, directory timestamps, read-only restore and NTFS rejection; the read-only removal check now actually removes the file; portable case-variant restore test on macOS.
+- Docs: CI/release job descriptions in README updated for the Windows job, stale v0.1 wording and `docs/` paths removed, and the `--check-ci` entry dropped from the 0.2.0 notes (it shipped in 0.1.0).
+
 ## [0.2.0] - 2026-12-28
 
 Windows support (ReFS) and a platform boundary for copy-on-write snapshot backends.
@@ -18,7 +34,6 @@ Windows support (ReFS) and a platform boundary for copy-on-write snapshot backen
 - Windows `rewind run` via `CreateProcessW`: argument quoting per MSVC rules, std-handle inheritance, Ctrl+C mapped to exit code 130, same snapshot/meta/rollback behavior as macOS.
 - Windows test helpers (`run_cli` / `spawn_cli` / `pump` / `stop_cli`) and `tests/test_windows.cpp` (filtered clone, restore, `run --rollback`, gc, forget).
 - `windows` CI job: builds with MSVC (`/W4 /utf-8 /permissive- /WX`) and runs the test suite with its temp directory on a ReFS VHD.
-- `--check-ci` benchmark gate set (relaxed limits for shared CI runners); `--check` stays the local 5× DoD gate.
 - `platform::FileLock`, `platform::free_bytes`, `platform::make_temp_dir`, `platform::set_mode`; store, diff and bench now use the platform boundary instead of POSIX APIs.
 
 ### Changed
@@ -55,7 +70,7 @@ First public release. macOS 13+ (Ventura or later) on APFS; universal binary (`a
 - `scripts/demo.sh` — self-checking 30-second demo (failed migration rollback, deleted folder recovery).
 - `.github/workflows/release.yml` — publishes release artifacts on `v*` tags.
 - `bench/bench.cpp` (`rewind_bench --check`) — benchmark harness with four 5× regression gates.
-- MIT license, English README (`README.md`), Korean README (`README.ko.md`),.
+- MIT license, English README (`README.md`), Korean README (`README.ko.md`).
 
 ### Performance
 
@@ -86,6 +101,7 @@ Measured on Apple M5, 24 GiB RAM, macOS 27.2.1, APFS, Release build (`rewind_ben
 - `undo` / `restore --last` toggle because restores save a `pre-restore` snapshot first.
 - Some status messages are Korean-only.
 
-[Unreleased]: https://github.com/jeonjw85/rewindfs/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/jeonjw85/rewindfs/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/jeonjw85/rewindfs/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/jeonjw85/rewindfs/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jeonjw85/rewindfs/releases/tag/v0.1.0

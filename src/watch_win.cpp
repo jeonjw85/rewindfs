@@ -1,4 +1,4 @@
-// Windows watcher backend: ReadDirectoryChangesW + debounce timer.
+// Windows watcher backend: overlapped ReadDirectoryChangesW + debounce timer.
 // Unlike APFS clonefile, Windows file copies / ReFS block clones do not touch
 // the source files, so no clone-source watermark filter is needed here; only
 // paths under .rewind or ignored by .rewindignore are dropped.
@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <ctime>
 #include <exception>
@@ -52,7 +53,9 @@ struct WatchState {
     std::string removed_path;
 };
 
-std::atomic<bool>* g_stop_flag = nullptr;
+// Process-lifetime stop flag: the console handler may run concurrently with
+// main-thread teardown, so it must never point at a stack object.
+std::atomic<bool> g_stop_flag{false};
 
 BOOL WINAPI console_ctrl_handler(DWORD type) {
     switch (type) {
@@ -61,9 +64,7 @@ BOOL WINAPI console_ctrl_handler(DWORD type) {
         case CTRL_CLOSE_EVENT:
         case CTRL_LOGOFF_EVENT:
         case CTRL_SHUTDOWN_EVENT:
-            if (g_stop_flag != nullptr) {
-                g_stop_flag->store(true);
-            }
+            g_stop_flag.store(true);
             return TRUE;
         default:
             return FALSE;
@@ -114,20 +115,13 @@ bool is_under_dot_rewind(const std::string& rel) {
     return rel == ".rewind" || rel.rfind(".rewind/", 0) == 0;
 }
 
-void handle_notification(WatchState& state, DWORD action, const wchar_t* name, int name_len) {
-    const std::string rel = to_generic_rel(wide_to_utf8(name, name_len));
-    if (rel.empty() || is_under_dot_rewind(rel)) {
-        return;
-    }
-    if (state.rules.is_under_excluded(rel)) {
-        return;
-    }
+void mark_dirty(WatchState& state, size_t events, bool removed, const std::string& removed_rel) {
     const auto now = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(state.mu);
-    state.pending_events += 1;
-    if (action == FILE_ACTION_REMOVED || action == FILE_ACTION_RENAMED_OLD_NAME) {
+    state.pending_events += events;
+    if (removed) {
         state.pending_removed = true;
-        state.removed_path = rel;
+        state.removed_path = removed_rel;
     }
     if (!state.debounce.dirty) {
         state.debounce.dirty = true;
@@ -136,26 +130,81 @@ void handle_notification(WatchState& state, DWORD action, const wchar_t* name, i
     state.debounce.last_event = now;
 }
 
-void watch_loop(HANDLE dir, WatchState& state, std::atomic<bool>& stop) {
+void handle_notification(WatchState& state, DWORD action, const wchar_t* name, int name_len) {
+    const std::string rel = to_generic_rel(wide_to_utf8(name, name_len));
+    if (rel.empty() || is_under_dot_rewind(rel)) {
+        return;
+    }
+    if (state.rules.is_under_excluded(rel)) {
+        return;
+    }
+    const bool removed = action == FILE_ACTION_REMOVED || action == FILE_ACTION_RENAMED_OLD_NAME;
+    mark_dirty(state, 1, removed, removed ? rel : std::string());
+}
+
+// Overlapped ReadDirectoryChangesW loop. Waiting on the request's event in
+// 100 ms slices (and CancelIoEx + GetOverlappedResult on stop) removes the
+// cancel-before-issue race of a synchronous call.
+void watch_loop(HANDLE dir, WatchState& state) {
     std::vector<DWORD> buffer(kBufferBytes / sizeof(DWORD));
-    while (!stop.load()) {
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (ev == nullptr) {
+        notice("[watch] warning: 이벤트 개체를 만들지 못했습니다");
+        return;
+    }
+    while (!g_stop_flag.load()) {
+        OVERLAPPED ov{};
+        ov.hEvent = ev;
+        ResetEvent(ev);
         DWORD bytes = 0;
-        const BOOL ok = ReadDirectoryChangesW(dir, buffer.data(), static_cast<DWORD>(buffer.size() * sizeof(DWORD)),
-                                              TRUE, kChangeFilter, &bytes, nullptr, nullptr);
-        if (!ok) {
-            if (stop.load()) {
+        const BOOL issued = ReadDirectoryChangesW(dir, buffer.data(),
+                                                  static_cast<DWORD>(buffer.size() * sizeof(DWORD)), TRUE,
+                                                  kChangeFilter, nullptr, &ov, nullptr);
+        if (!issued && GetLastError() != ERROR_IO_PENDING) {
+            if (g_stop_flag.load()) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
+        bool completed = false;
+        while (!g_stop_flag.load()) {
+            const DWORD waited = WaitForSingleObject(ev, 100);
+            if (waited == WAIT_OBJECT_0) {
+                completed = true;
+                break;
+            }
+            if (waited == WAIT_FAILED) {
+                break;
+            }
+        }
+        if (!completed) {
+            CancelIoEx(dir, &ov);
+            DWORD ignored = 0;
+            GetOverlappedResult(dir, &ov, &ignored, TRUE);
+            break;
+        }
+        if (!GetOverlappedResult(dir, &ov, &bytes, FALSE)) {
+            if (g_stop_flag.load() || GetLastError() == ERROR_OPERATION_ABORTED) {
                 break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             continue;
         }
         if (bytes == 0) {
-            continue;  // overflow: notifications were lost; keep watching
+            // Buffer overflow: notifications were lost. Treat the tree as dirty
+            // so the pending snapshot still captures whatever changed.
+            notice("[watch] warning: 변경 알림 버퍼가 넘쳐 일부 이벤트를 놓쳤습니다");
+            mark_dirty(state, 1, false, std::string());
+            continue;
         }
         const BYTE* base = reinterpret_cast<const BYTE*>(buffer.data());
         size_t offset = 0;
-        while (true) {
+        while (offset + offsetof(FILE_NOTIFY_INFORMATION, FileName) <= bytes) {
             const auto* info = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(base + offset);
+            if (offset + offsetof(FILE_NOTIFY_INFORMATION, FileName) + info->FileNameLength > bytes) {
+                break;
+            }
             handle_notification(state, info->Action, info->FileName,
                                 static_cast<int>(info->FileNameLength / sizeof(WCHAR)));
             if (info->NextEntryOffset == 0) {
@@ -167,6 +216,7 @@ void watch_loop(HANDLE dir, WatchState& state, std::atomic<bool>& stop) {
             }
         }
     }
+    CloseHandle(ev);
 }
 
 void take_snapshot(WatchState& state) {
@@ -222,21 +272,28 @@ int run_watch(const store::Root& root, const WatchOptions& opts) {
     state.max_wait_ms = opts.max_wait_ms >= 0 ? opts.max_wait_ms : config.watch.max_wait_ms;
     state.rules = store::load_ignore(root);
 
-    HANDLE dir = CreateFileW(root.path.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                             nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    HANDLE dir = CreateFileW(root.path.c_str(), FILE_LIST_DIRECTORY,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
     if (dir == INVALID_HANDLE_VALUE) {
         throw Error("감시 경로를 열지 못했습니다 — " + root.path.string());
     }
 
-    std::atomic<bool> stop{false};
-    g_stop_flag = &stop;
+    g_stop_flag.store(false);
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
 
-    std::thread worker(watch_loop, dir, std::ref(state), std::ref(stop));
+    std::thread worker;
+    try {
+        worker = std::thread(watch_loop, dir, std::ref(state));
+    } catch (...) {
+        SetConsoleCtrlHandler(console_ctrl_handler, FALSE);
+        CloseHandle(dir);
+        throw;
+    }
     notice("watching " + root.path.string() + " (debounce=" + std::to_string(state.debounce_ms) +
            "ms, max-wait=" + std::to_string(state.max_wait_ms) + "ms)");
 
-    while (!stop.load()) {
+    while (!g_stop_flag.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
         bool due = false;
         {
@@ -249,11 +306,10 @@ int run_watch(const store::Root& root, const WatchOptions& opts) {
         }
     }
 
-    CancelIoEx(dir, nullptr);
     worker.join();
     CloseHandle(dir);
     SetConsoleCtrlHandler(console_ctrl_handler, FALSE);
-    g_stop_flag = nullptr;
+    g_stop_flag.store(false);
     return 0;
 }
 

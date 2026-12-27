@@ -163,3 +163,33 @@ TEST_CASE("restore defers trash deletion to gc") {
     run_gc(r, {});
     CHECK(fs::is_empty(r.tmp_dir()));  // gc가 tmp/*를 정리
 }
+
+TEST_CASE("restore matches case-variant live names on case-insensitive volumes") {
+    TempDir t;
+    { std::ofstream(t.path / "Report.txt") << "v0"; }
+    const bool case_insensitive = fs::exists(t.path / "report.txt");
+    if (!case_insensitive) {
+        return;  // case-sensitive volume: both spellings are distinct files
+    }
+    store::init_root(t.path, {});
+    Root r = *store::find_root(t.path);
+    auto snap = store::create_snapshot(r, {.kind = SnapshotKind::Manual, .message = "v1"});
+    fs::remove(r.path / "Report.txt");
+    { std::ofstream(r.path / "report.txt") << "bad"; }
+    restore_snapshot(r, {.snapshot_id = snap.id});
+    int files = 0;
+    bool saw_report = false;
+    for (const auto& entry : fs::directory_iterator(r.path)) {
+        const std::string name = entry.path().filename().string();
+        if (name == ".rewind" || name == ".rewindignore") {
+            continue;
+        }
+        ++files;
+        if (name == "Report.txt") {
+            saw_report = true;
+        }
+    }
+    CHECK(files == 1);
+    CHECK(saw_report);
+    CHECK(fsops::read_file(r.path / "Report.txt") == "v0");
+}
