@@ -4,8 +4,10 @@
 #include <rewind/ignore.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <iostream>
@@ -672,6 +674,207 @@ CreatedSnapshot create_snapshot(const Root& root, const CreateOptions& opts) {
         std::cerr << "rewind: auto_gc 실패: " << e.what() << "\n";
     }
     return created;
+}
+
+namespace {
+
+bool entry_exists(const fs::path& p) {
+    std::error_code ec;
+    const fs::file_status st = fs::symlink_status(p, ec);
+    return !ec && fs::exists(st);
+}
+
+std::string unique_tmp_tag() {
+    static std::atomic<uint64_t> seq{0};
+    const uint64_t n = seq.fetch_add(1, std::memory_order_relaxed);
+    std::random_device rd;
+    const uint64_t r = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%ld-%llu-%016llx", static_cast<long>(::getpid()),
+                  static_cast<unsigned long long>(n), static_cast<unsigned long long>(r));
+    return std::string(buf);
+}
+
+void ensure_dir(const fs::path& dir) {
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (ec) {
+        throw Error(ec.message() + " — " + dir.string());
+    }
+}
+
+RestoreResult restore_snapshot_locked(const Root& root, const RestoreOptions& opts) {
+    const std::optional<Meta> target = find_snapshot_unlocked(root, opts.snapshot_id);
+    if (!target.has_value()) {
+        throw Error("스냅샷을 찾을 수 없습니다: " + opts.snapshot_id);
+    }
+    const std::string target_id = target->id;
+    const fs::path target_tree = root.snapshot_tree_dir(target_id);
+
+    // 1. --path validation happens before any snapshot is created.
+    std::optional<std::string> rel;
+    fs::path src;
+    fs::path dest;
+    if (opts.path.has_value()) {
+        rel = fsops::normalize_rel_path(*opts.path);
+        if (fsops::has_symlink_component(root.path, *rel)) {
+            throw Error("심링크를 통과하는 경로는 복원할 수 없습니다: " + *rel);
+        }
+        src = target_tree / *rel;
+        if (!entry_exists(src)) {
+            throw Error("스냅샷에 해당 경로가 없습니다: " + *rel);
+        }
+        dest = root.path / *rel;
+        std::error_code ec;
+        if (!fs::is_directory(dest.parent_path(), ec) || ec) {
+            throw Error("부모 디렉터리가 없습니다 — 부모 디렉터리를 먼저 --path로 복원하세요");
+        }
+    }
+
+    // 2. Pre-restore backup, then the crash hook.
+    CreateOptions pre_opts;
+    pre_opts.kind = SnapshotKind::PreRestore;
+    pre_opts.message = opts.pre_restore_message.empty() ? ("before restore to " + target_id)
+                                                         : opts.pre_restore_message;
+    const std::string pre_id = create_snapshot_locked(root, pre_opts).id;
+    fsops::test_crash_point("after_pre_restore");
+
+    const std::string tag = unique_tmp_tag();
+    size_t done = 0;
+
+    if (rel.has_value()) {
+        // 3. Single-path restore. The destination's parent was validated above.
+        std::error_code ec;
+        const fs::file_status src_status = fs::symlink_status(src, ec);
+        if (ec) {
+            throw Error(ec.message() + " — " + src.string());
+        }
+        const fs::path trash_dir = root.tmp_dir() / ("trash-" + target_id + "-" + tag);
+        const fs::path trashed = trash_dir / dest.filename();
+        if (fs::is_directory(src_status)) {
+            const fs::path stage_dir = root.tmp_dir() / ("stage-" + target_id + "-" + tag);
+            const fs::path payload = stage_dir / "payload";
+            ensure_dir(stage_dir);
+            fsops::clone_entry(src, payload);
+            fsops::test_crash_point("after_stage");
+            if (entry_exists(dest)) {
+                ensure_dir(trash_dir);
+                fsops::rename_path(dest, trashed);
+            }
+            fsops::rename_path(payload, dest);
+            fsops::remove_tree_quiet(stage_dir);
+            fsops::remove_tree_quiet(trash_dir);
+        } else {
+            const fs::path work_dir = root.tmp_dir() / ("restore-" + target_id + "-" + tag);
+            const fs::path payload = work_dir / "payload";
+            ensure_dir(work_dir);
+            fsops::clone_entry(src, payload);
+            if (entry_exists(dest)) {
+                std::error_code dest_ec;
+                const fs::file_status dest_status = fs::symlink_status(dest, dest_ec);
+                if (dest_ec) {
+                    throw Error(dest_ec.message() + " — " + dest.string());
+                }
+                if (fs::is_directory(dest_status)) {
+                    ensure_dir(trash_dir);
+                    fsops::rename_path(dest, trashed);
+                }
+            }
+            // rename() atomically replaces an existing file or symlink.
+            fsops::rename_path(payload, dest);
+            fsops::remove_tree_quiet(work_dir);
+            fsops::remove_tree_quiet(trash_dir);
+        }
+        done = 1;
+    } else {
+        // 4. Full-tree restore.
+        std::vector<std::string> lines = load_ignore(root).patterns();
+        lines.insert(lines.end(), target->excluded.begin(), target->excluded.end());
+        const IgnoreRules union_rules = IgnoreRules::parse_lines(lines);
+
+        const fs::path stage_dir = root.tmp_dir() / ("stage-" + target_id + "-" + tag);
+        const fs::path trash_dir = root.tmp_dir() / ("trash-" + target_id + "-" + tag);
+
+        fsops::CloneStats stats;
+        fsops::clone_root_contents(target_tree, stage_dir, union_rules, &stats);
+        fsops::test_crash_point("after_stage");
+
+        std::vector<std::string> names;
+        {
+            std::error_code ec;
+            fs::directory_iterator it(stage_dir, ec);
+            if (ec) {
+                throw Error(ec.message() + " — " + stage_dir.string());
+            }
+            const fs::directory_iterator end;
+            for (; it != end; it.increment(ec)) {
+                if (ec) {
+                    throw Error(ec.message() + " — " + stage_dir.string());
+                }
+                names.push_back(it->path().filename().string());
+            }
+        }
+        {
+            std::error_code ec;
+            fs::directory_iterator it(root.path, ec);
+            if (ec) {
+                throw Error(ec.message() + " — " + root.path.string());
+            }
+            const fs::directory_iterator end;
+            for (; it != end; it.increment(ec)) {
+                if (ec) {
+                    throw Error(ec.message() + " — " + root.path.string());
+                }
+                const fs::path entry_path = it->path();
+                const std::string name = entry_path.filename().string();
+                if (name == ".rewind") {
+                    continue;
+                }
+                std::error_code sec;
+                const fs::file_status st = fs::symlink_status(entry_path, sec);
+                if (sec) {
+                    throw Error(sec.message() + " — " + entry_path.string());
+                }
+                if (union_rules.is_excluded(name, fs::is_directory(st))) {
+                    continue;
+                }
+                names.push_back(name);
+            }
+        }
+        std::sort(names.begin(), names.end());
+        names.erase(std::unique(names.begin(), names.end()), names.end());
+
+        for (const std::string& name : names) {
+            const fs::path staged = stage_dir / name;
+            const fs::path live = root.path / name;
+            const bool has_staged = entry_exists(staged);
+            const bool has_live = entry_exists(live);
+            if (has_staged && has_live) {
+                ensure_dir(trash_dir);
+                fsops::rename_path(live, trash_dir / name);
+                fsops::rename_path(staged, live);
+            } else if (has_staged) {
+                fsops::rename_path(staged, live);
+            } else if (has_live) {
+                ensure_dir(trash_dir);
+                fsops::rename_path(live, trash_dir / name);
+            }
+            ++done;
+            fsops::test_crash_point("mid_swap:" + std::to_string(done));
+        }
+
+        fsops::remove_tree_quiet(stage_dir);
+        fsops::remove_tree_quiet(trash_dir);
+    }
+
+    return RestoreResult{target_id, pre_id, done};
+}
+
+}  // namespace
+
+RestoreResult restore_snapshot(const Root& root, const RestoreOptions& opts) {
+    const Lock lock(root, true);
+    return restore_snapshot_locked(root, opts);
 }
 
 }  // namespace rewindfs::store

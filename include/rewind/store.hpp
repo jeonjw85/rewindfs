@@ -106,4 +106,18 @@ struct ForgetResult {
 
 ForgetResult forget_snapshot(const Root& root, const std::string& arg);
 
+struct RestoreOptions {
+    std::string snapshot_id;
+    std::optional<std::string> path;
+    std::string pre_restore_message;  // 비면 "before restore to <snapshot_id>"
+};
+
+struct RestoreResult {
+    std::string snapshot_id;
+    std::optional<std::string> pre_restore_id;
+    size_t entries_affected = 0;
+};
+
+RestoreResult restore_snapshot(const Root& root, const RestoreOptions& opts);
+
 }  // namespace rewindfs::store

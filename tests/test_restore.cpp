@@ -1,0 +1,69 @@
+#include <doctest/doctest.h>
+#include <nlohmann/json.hpp>
+#include <rewind/store.hpp>
+#include <rewind/fsops.hpp>
+#include <fstream>
+#include "helpers.hpp"
+using namespace rewindfs; using namespace rewindfs::store; namespace fs = std::filesystem;
+
+static Root seeded(const TempDir& t) {
+    fs::create_directories(t.path / "src"); fs::create_directories(t.path / "node_modules");
+    { std::ofstream(t.path / "a.txt") << "orig"; std::ofstream(t.path / "src" / "m.txt") << "m0";
+      std::ofstream(t.path / "node_modules" / "x.js") << "nm0"; }
+    init_root(t.path, {});
+    return *find_root(t.path);
+}
+
+TEST_CASE("restore: deleted file, modified tree, excluded untouched, pre-restore recorded") {
+    TempDir t; Root r = seeded(t);
+    auto snap0 = latest_id(r);
+    { std::ofstream(r.path / "a.txt") << "bad"; fs::remove(r.path / "src" / "m.txt");
+      std::ofstream(r.path / "extra.txt") << "extra"; fs::create_directories(r.path / "extra_dir");
+      std::ofstream(r.path / "extra_dir" / "y") << "y";
+      std::ofstream(r.path / "node_modules" / "x.js") << "nm-changed"; }
+    store::create_snapshot(r, {.kind = SnapshotKind::Manual, .message = "broken"});
+    auto res = restore_snapshot(r, {.snapshot_id = snap0});
+    CHECK(res.snapshot_id == snap0); REQUIRE(res.pre_restore_id.has_value());
+    CHECK(fsops::read_file(r.path / "a.txt") == "orig");
+    CHECK(fsops::read_file(r.path / "src" / "m.txt") == "m0");
+    CHECK_FALSE(fs::exists(r.path / "extra.txt")); CHECK_FALSE(fs::exists(r.path / "extra_dir"));
+    CHECK(fsops::read_file(r.path / "node_modules" / "x.js") == "nm-changed");   // 제외 경로 무변경
+    auto pre = *find_snapshot(r, *res.pre_restore_id);
+    CHECK(pre.kind == SnapshotKind::PreRestore);
+    CHECK(pre.message == "before restore to " + snap0);
+    CHECK(fsops::read_file(r.snapshot_tree_dir(*res.pre_restore_id) / "a.txt") == "bad");  // 백업 확인
+    // 스냅샷 excluded 합집합 보호: init 때 node_modules 제외 -> 이후 ignore에서 빼도 복원이 지우지 않음
+    { std::ofstream f(r.path / ".rewindignore"); f << ""; }
+    std::ofstream(r.path / "node_modules" / "new.txt") << "new";
+    restore_snapshot(r, {.snapshot_id = snap0});
+    CHECK(fsops::read_file(r.path / "node_modules" / "new.txt") == "new");
+}
+
+TEST_CASE("restore --path file/dir and odd names; undo via CLI; dry-run no-op") {
+    TempDir t; Root r = seeded(t);
+    { std::ofstream(r.path / "src" / "m.txt") << "m1";
+      std::ofstream(r.path / "with space.txt") << "s0"; fs::remove(r.path / "a.txt"); }
+    auto snap = store::create_snapshot(r, {.kind = SnapshotKind::Manual, .message = "v1"});
+    { std::ofstream(r.path / "src" / "m.txt") << "m2"; std::ofstream(r.path / "src" / "new.txt") << "n";
+      std::ofstream(r.path / "with space.txt") << "s2"; }
+    auto res = restore_snapshot(r, {.snapshot_id = snap.id, .path = "src"});
+    CHECK(fsops::read_file(r.path / "src" / "m.txt") == "m1");
+    CHECK_FALSE(fs::exists(r.path / "src" / "new.txt"));
+    restore_snapshot(r, {.snapshot_id = snap.id, .path = "with space.txt"});
+    CHECK(fsops::read_file(r.path / "with space.txt") == "s0");
+    CHECK_THROWS_WITH_AS(restore_snapshot(r, {.snapshot_id = snap.id, .path = "../x"}), doctest::Contains("--path"), Error);
+    CHECK_THROWS_AS(restore_snapshot(r, {.snapshot_id = snap.id, .path = ".rewind/config.json"}), Error);
+    CHECK_THROWS_WITH_AS(restore_snapshot(r, {.snapshot_id = snap.id, .path = "src/missing"}), doctest::Contains("스냅샷에 해당 경로가 없습니다"), Error);
+    fs::create_symlink(t.path, r.path / "escape");
+    CHECK_THROWS_WITH_AS(restore_snapshot(r, {.snapshot_id = snap.id, .path = "escape/a.txt"}), doctest::Contains("심링크를 통과하는 경로"), Error);
+    // CLI undo 토글 + dry-run
+    auto u1 = run_cli({"undo"}, t.path); CHECK(u1.exit_code == 0); CHECK(u1.out.find("restored ") != std::string::npos);
+    auto before = fsops::read_file(r.path / "with space.txt");
+    auto snaps_before = nlohmann::json::parse(run_cli({"log", "--json", "-n", "100"}, t.path).out).size();
+    auto dry = run_cli({"restore", "--last", "--dry-run"}, t.path);
+    CHECK(dry.exit_code == 0); CHECK(dry.out.find(" added, ") != std::string::npos);
+    CHECK(fsops::read_file(r.path / "with space.txt") == before);
+    CHECK(nlohmann::json::parse(run_cli({"log", "--json", "-n", "100"}, t.path).out).size() == snaps_before); // dry-run은 pre-restore도 안 만듦
+    auto u2 = run_cli({"undo"}, t.path); CHECK(u2.exit_code == 0);                   // 토글
+    CHECK(fsops::read_file(r.path / "with space.txt") != before);
+}

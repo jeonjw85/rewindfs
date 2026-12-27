@@ -38,6 +38,8 @@ void print_usage(std::ostream& os) {
        << "  diff A [B] [--json]                    show changes from A to B (B defaults to current)\n"
        << "  gc [--dry-run]                         remove snapshots beyond the retention policy\n"
        << "  forget SNAP                            delete a snapshot or pin\n"
+       << "  restore (SNAP | --last) [--path REL] [--dry-run]  restore files from a snapshot\n"
+       << "  undo                                   restore the latest snapshot (same as restore --last)\n"
        << "  help [command]                         show this help\n"
        << "\n"
        << "global options:\n"
@@ -48,7 +50,7 @@ void print_usage(std::ostream& os) {
 
 bool is_known_command(const std::string& name) {
     return name == "init" || name == "snap" || name == "log" || name == "diff" || name == "gc" ||
-           name == "forget" || name == "help";
+           name == "forget" || name == "restore" || name == "undo" || name == "help";
 }
 
 bool is_option_token(const std::string& token) {
@@ -412,6 +414,119 @@ int cmd_forget(const std::vector<std::string>& args, std::optional<fs::path>& ro
     return 0;
 }
 
+int run_restore(const store::Root& root, const std::string& snapshot_id, const std::optional<std::string>& raw_path,
+                bool dry_run) {
+    if (dry_run) {
+        std::vector<diff::Entry> entries = diff::diff_snapshots(root, snapshot_id, "current");
+        if (raw_path.has_value()) {
+            const std::string rel = fsops::normalize_rel_path(*raw_path);
+            std::vector<diff::Entry> filtered;
+            for (diff::Entry& entry : entries) {
+                if (entry.path == rel || entry.path.starts_with(rel + "/")) {
+                    filtered.push_back(std::move(entry));
+                }
+            }
+            entries = std::move(filtered);
+        }
+        const diff::Summary summary = diff::summarize(entries);
+        std::string out = std::to_string(summary.added) + " added, " + std::to_string(summary.modified) +
+                          " modified, " + std::to_string(summary.removed) + " removed\n";
+        const size_t limit = std::min<size_t>(entries.size(), 20);
+        const std::vector<diff::Entry> shown(entries.begin(), entries.begin() + static_cast<std::ptrdiff_t>(limit));
+        out += diff::format_human(shown);
+        std::cout << out;
+        return 0;
+    }
+    store::RestoreOptions opts;
+    opts.snapshot_id = snapshot_id;
+    opts.path = raw_path;
+    const store::RestoreResult result = store::restore_snapshot(root, opts);
+    const std::string backup = result.pre_restore_id.has_value() ? *result.pre_restore_id : std::string("-");
+    std::cout << "restored " << result.entries_affected << " entries from " << result.snapshot_id
+              << " (backup: " << backup << ")\n";
+    return 0;
+}
+
+int cmd_restore(const std::vector<std::string>& args, std::optional<fs::path>& root_flag) {
+    bool last = false;
+    bool dry_run = false;
+    std::optional<std::string> path;
+    std::optional<std::string> snap;
+    bool options_ended = false;
+    for (size_t i = 0; i < args.size();) {
+        const std::string token = args[i];
+        if (!options_ended && token == "--") {
+            options_ended = true;
+            ++i;
+            continue;
+        }
+        if (!options_ended && is_option_token(token)) {
+            if (token == "--help" || token == "-h") {
+                throw HelpRequested{};
+            }
+            if (token == "--root") {
+                root_flag = fs::path(take_value(args, i, token));
+                continue;
+            }
+            if (token == "--last") {
+                last = true;
+                ++i;
+                continue;
+            }
+            if (token == "--path") {
+                path = take_value(args, i, token);
+                continue;
+            }
+            if (token == "--dry-run") {
+                dry_run = true;
+                ++i;
+                continue;
+            }
+            throw UsageError("알 수 없는 옵션: " + token);
+        }
+        if (snap.has_value()) {
+            throw UsageError("예상치 않은 인자입니다: " + token);
+        }
+        snap = token;
+        ++i;
+    }
+    if (last && snap.has_value()) {
+        throw UsageError("스냅샷 인자와 --last는 함께 사용할 수 없습니다");
+    }
+    if (!last && !snap.has_value()) {
+        throw UsageError("restore 명령에는 스냅샷 인자 또는 --last가 필요합니다");
+    }
+
+    const store::Root root = store::resolve_root(root_flag);
+    const std::string id = last ? store::latest_id(root) : store::resolve_snapshot_arg(root, *snap);
+    return run_restore(root, id, path, dry_run);
+}
+
+int cmd_undo(const std::vector<std::string>& args, std::optional<fs::path>& root_flag) {
+    bool options_ended = false;
+    for (size_t i = 0; i < args.size();) {
+        const std::string token = args[i];
+        if (!options_ended && token == "--") {
+            options_ended = true;
+            ++i;
+            continue;
+        }
+        if (!options_ended && is_option_token(token)) {
+            if (token == "--help" || token == "-h") {
+                throw HelpRequested{};
+            }
+            if (token == "--root") {
+                root_flag = fs::path(take_value(args, i, token));
+                continue;
+            }
+            throw UsageError("알 수 없는 옵션: " + token);
+        }
+        throw UsageError("예상치 않은 인자입니다: " + token);
+    }
+    const store::Root root = store::resolve_root(root_flag);
+    return run_restore(root, store::latest_id(root), std::nullopt, false);
+}
+
 int cmd_help(const std::vector<std::string>& args) {
     std::optional<std::string> topic;
     bool options_ended = false;
@@ -500,6 +615,12 @@ int run_impl(int argc, char** argv) {
     }
     if (command == "forget") {
         return cmd_forget(rest, root_flag);
+    }
+    if (command == "restore") {
+        return cmd_restore(rest, root_flag);
+    }
+    if (command == "undo") {
+        return cmd_undo(rest, root_flag);
     }
     if (command == "help") {
         return cmd_help(rest);

@@ -47,6 +47,7 @@ add_executable(rewind_tests
   tests/test_fsops.cpp
   tests/test_store.cpp
   tests/test_diff.cpp
+  tests/test_restore.cpp
   tests/test_integration.cpp
 )
 target_link_libraries(rewind_tests PRIVATE rewindcore)
