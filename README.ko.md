@@ -209,4 +209,3 @@ $ REWIND_REPO_SLUG=jeonjw85/rewindfs scripts/release.sh
 - [English README](README.md)
 - [CHANGELOG.md](CHANGELOG.md)
 - [LICENSE](LICENSE) (MIT)
-- [docs](docs)

@@ -55,7 +55,7 @@ First public release. macOS 13+ (Ventura or later) on APFS; universal binary (`a
 - `scripts/demo.sh` — self-checking 30-second demo (failed migration rollback, deleted folder recovery).
 - `.github/workflows/release.yml` — publishes release artifacts on `v*` tags.
 - `bench/bench.cpp` (`rewind_bench --check`) — benchmark harness with four 5× regression gates.
-- MIT license, English README (`README.md`), Korean README (`README.ko.md`), and release notes.
+- MIT license, English README (`README.md`), Korean README (`README.ko.md`),.
 
 ### Performance
 
