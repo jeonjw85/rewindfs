@@ -39,7 +39,7 @@ $ curl -fsSL https://raw.githubusercontent.com/jeonjw85/rewindfs/main/scripts/in
 
 - 릴리스 tarball과 `.sha256`을 받아 검증한 뒤 `rewind` 설치(macOS universal tarball 또는 Linux x64 tarball)
 - 기본 설치 위치 `/usr/local/bin`, 쓰기 권한 없으면 `~/.local/bin`
-- 환경변수 `REWIND_VERSION`(기본 `0.3.0`), `REWIND_INSTALL_DIR`
+- 환경변수 `REWIND_VERSION`(기본 `0.3.1`), `REWIND_INSTALL_DIR`
 
 ### 소스 빌드
 
@@ -51,7 +51,8 @@ $ cmake --build build
 $ ./build/rewind --version
 ```
 
-- macOS arm64 + x86_64 universal, Windows x64(`rewind.exe`), Linux x64 바이너리, 런타임 의존성 없음
+- macOS arm64 + x86_64 universal, Windows x64(`rewind.exe`), Linux x64 바이너리 제공
+- macOS·Windows 바이너리는 별도 런타임 의존성 없음, Linux x64 바이너리는 glibc 2.31 이상(Ubuntu 20.04+, Debian 11+)에만 동적 링크(정적 libstdc++/libgcc)
 - Linux는 XFS/btrfs 같은 reflink 지원 파일시스템 필요, ext4는 `init`이 거부
 - vendored 헤더: nlohmann/json 3.11.3(바이너리에 포함), doctest 2.4.11(테스트 전용)
 
@@ -166,7 +167,7 @@ APFS 클론이 아껴 주는 건 파일 데이터이고, 파일마다 메타데�
 
 - macOS 13+ / APFS, Windows 10/11 + ReFS, Linux + reflink 지원 파일시스템(XFS, btrfs 등) 전용, 일반 NTFS와 ext4는 `init`이 거부
 - Windows는 4KB 배수 파일만 블록 클론, 작은 파일·비정렬 파일은 복사 fallback이라 파일 수 많은 폴더에서 스냅샷 비용 증가, Windows x64 바이너리는 GitHub Releases의 `rewindfs-v<버전>-windows-x64.zip`으로 제공(`rewind.exe`), 설치 프로그램은 아직 없음
-- Linux는 파일 크기 제약 없이 `FICLONE`으로 클론하지만 디렉터리 단위 클론이 없어 파일 수에 비례해 시간이 늘고, 클론 뒤 권한·xattr·atime/mtime을 별도로 복사, Linux x64 바이너리는 GitHub Releases의 `rewindfs-v<버전>-linux-x64.tar.gz`(+`.sha256`)로 제공
+- Linux는 파일 크기 제약 없이 `FICLONE`으로 클론하지만 디렉터리 단위 클론이 없어 파일 수에 비례해 시간이 늘고, 클론 뒤 권한·xattr·atime/mtime을 별도로 복사, Linux x64 바이너리는 GitHub Releases의 `rewindfs-v<버전>-linux-x64.tar.gz`(+`.sha256`)로 제공(glibc 2.31 이상, Ubuntu 20.04 컨테이너 빌드)
 - Linux `watch`는 디렉터리마다 inotify watch를 하나씩 잡음, `/proc/sys/fs/inotify/max_user_watches` 한도를 넘으면 경고 후 새 디렉터리를 감시하지 못함, 디렉터리 생성·삭제·이름변경 시 watch 표를 갱신
 - Windows에서는 폴더 안 파일이 하나라도 열려 있으면 디렉터리 rename 실패, 복원 전 쓰는 프로세스 정지 필수
 - Windows `watch`는 `ReadDirectoryChangesW` 기반(클론 원본 이벤트 워터마크 없음), 포그라운드 전용
@@ -175,11 +176,11 @@ APFS 클론이 아껴 주는 건 파일 데이터이고, 파일마다 메타데�
 - 쓰는 중인 파일은 torn state로 찍힐 수 있음, 일관성이 필요하면 쓰는 프로세스 정지
 - 빠른 경로 안의 FIFO는 macOS에서는 APFS가 그대로 복제하고 Linux에서는 권한·시각과 함께 재생성, 소켓·디바이스 노드는 Linux에서 skip, 최상위·느린 경로의 특수 파일은 skip
 - 깊이 ≥1의 `.rewind`는 일반 콘텐츠로 취급, 루트 `.rewind/`만 저장소
-- ACL·BSD flags 보존 미보장(심링크·권한·xattr·mtime은 macOS·Linux에서 보존·테스트됨)
+- ACL·BSD flags 보존 미보장(심링크 대상·권한·xattr·mtime은 macOS·Linux에서 보존·테스트됨, Linux는 `FICLONE` 뒤 메타데이터를 별도 복사하며 심링크 mtime도 보존, 심링크 xattr은 보장하지 않음)
 - 복원으로 바뀐 트리는 `.rewind/tmp/trash-*`에 남고 `rewind gc`가 회수, 복원 직후 공간 회수는 `gc` 실행 시
 - 복원 전에는 폴더를 쓰는 프로세스 정지 권장
 - `watch`는 `auto` 스냅샷 실행 중(자동 GC 포함)과 직후 ~20 ms 사이에 감시 트리 어디서든 발생한 클론형 변경(`cp -c`, `cp -cR`, Finder 복제)을 워터마크로 무시, 다음 비클론 변경 때 스냅샷
-- `.rewindignore` 변경과 감시 루트 삭제·이름변경은 `watch` 재시작 필요
+- `.rewindignore` 변경과 감시 루트 삭제·이름변경은 `watch` 재시작 필요(Linux에서는 감시 루트가 삭제·이동되면 `watch`가 오류로 종료)
 - `watch`는 포그라운드 전용, launchd 에이전트 없음
 - `undo`/`restore --last`는 토글, 복원 전에 `pre-restore` 스냅샷을 먼저 만들기 때문
 - `restore --path DIR`은 `.rewindignore`를 무시하고 디렉터리 전체를 교체, 제외 하위 경로(`node_modules/` 등)는 이전 디렉터리와 함께 `trash-*`로 이동하고 `gc`가 회수(전체 복원은 제외 경로 보존)

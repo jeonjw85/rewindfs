@@ -134,3 +134,22 @@ TEST_CASE("watch snapshots on change, ignores excluded and .rewind, emits deleti
     }
     pump(proc);
 }
+
+#ifdef __linux__
+TEST_CASE("linux watch exits with an error when the watched root is removed") {
+    TempDir t; { std::ofstream(t.path / "a.txt") << "a"; }
+    init_root(t.path, {});
+    auto proc = spawn_cli({"--root", t.path.string(), "watch", "--debounce", "100", "--max-wait", "400"}, t.path);
+    wait_until([&] { pump(proc); return proc.err.find("watching ") != std::string::npos; }, 5000);
+    std::error_code ec;
+    fs::remove_all(t.path, ec);
+    CHECK(wait_exit(proc, 3000));
+    if (!proc.exited) {
+        stop_cli(proc);
+        wait_exit(proc, 1000);
+    }
+    pump(proc);
+    CHECK(proc.exit_code == 1);
+    CHECK(proc.err.find("감시 경로가 삭제되거나 이동되었습니다") != std::string::npos);
+}
+#endif

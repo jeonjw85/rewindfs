@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(rewindfs VERSION 0.3.0 LANGUAGES CXX)
+project(rewindfs VERSION 0.3.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,10 +22,19 @@ else()
   function(rewind_embed_manifest target)
   endfunction()
   set(REWIND_WARN_FLAGS -Wall -Wextra -Wpedantic -Werror)
-  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    # GCC treats omitted fields in C++20 designated initializers as a warning;
-    # they are intentional (remaining members use their default initializers).
-    list(APPEND REWIND_WARN_FLAGS -Wno-missing-field-initializers)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    include(CheckCXXCompilerFlag)
+    # GCC and Clang 18+ treat omitted fields in C++20 designated initializers
+    # as warnings; they are intentional (remaining members use their default
+    # initializers). Probe each flag so older compilers stay happy.
+    check_cxx_compiler_flag(-Wno-missing-field-initializers REWIND_CC_HAS_NO_MISSING_FIELD_INIT)
+    if(REWIND_CC_HAS_NO_MISSING_FIELD_INIT)
+      list(APPEND REWIND_WARN_FLAGS -Wno-missing-field-initializers)
+    endif()
+    check_cxx_compiler_flag(-Wno-missing-designated-field-initializers REWIND_CC_HAS_NO_MISSING_DESIGNATED_INIT)
+    if(REWIND_CC_HAS_NO_MISSING_DESIGNATED_INIT)
+      list(APPEND REWIND_WARN_FLAGS -Wno-missing-designated-field-initializers)
+    endif()
   endif()
 endif()
 

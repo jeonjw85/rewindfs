@@ -7,7 +7,7 @@ using namespace std::filesystem;
 namespace fs = std::filesystem;
 
 TEST_CASE("cli basics: version, help, usage errors") {
-    auto v = run_cli({"--version"}); CHECK(v.exit_code == 0); CHECK(v.out.find("rewind 0.3.0") != std::string::npos);
+    auto v = run_cli({"--version"}); CHECK(v.exit_code == 0); CHECK(v.out.find("rewind 0.3.1") != std::string::npos);
     auto h = run_cli({"--help"}); CHECK(h.exit_code == 0); CHECK(h.out.find("init") != std::string::npos);
     CHECK(run_cli({}).exit_code == 2);
     CHECK(run_cli({"bogus"}).exit_code == 2);

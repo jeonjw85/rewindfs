@@ -89,6 +89,8 @@ struct WatchState {
     bool pending_removed = false;
     std::string removed_path;
     int fd = -1;
+    int root_wd = -1;
+    bool root_lost = false;
     bool warned_limit = false;
     std::unordered_map<int, std::string> wd_to_rel;   // watch descriptor -> relative dir ("" = root)
     std::unordered_map<std::string, int> rel_to_wd;   // relative dir -> watch descriptor
@@ -173,11 +175,15 @@ std::string rel_from_name(const std::string& parent_rel, const struct inotify_ev
 void scan_children(WatchState& state, const std::string& rel);
 
 void add_subtree(WatchState& state, const std::string& rel, bool root_node) {
-    if (add_watch_dir(state, rel, !root_node) < 0) {
+    const int wd = add_watch_dir(state, rel, !root_node);
+    if (wd < 0) {
         if (root_node) {
             throw Error("감시 경로를 열지 못했습니다 — " + state.root->path.string());
         }
         return;
+    }
+    if (rel.empty()) {
+        state.root_wd = wd;
     }
     scan_children(state, rel);
 }
@@ -237,6 +243,25 @@ void remove_subtree_watches(WatchState& state, const std::string& rel_prefix) {
     }
 }
 
+// Rebuild the whole watch table on queue overflow: directory create/delete/
+// rename events may have been lost, so existing watches can no longer be
+// trusted to cover the tree. A fresh inotify fd also drops stale descriptor
+// mappings and queued IN_IGNORED events before rescanning.
+void rebuild_watches(WatchState& state) {
+    if (state.fd >= 0) {
+        ::close(state.fd);
+        state.fd = -1;
+    }
+    state.wd_to_rel.clear();
+    state.rel_to_wd.clear();
+    state.root_wd = -1;
+    state.fd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (state.fd < 0) {
+        throw Error("inotify를 다시 초기화하지 못했습니다 — " + state.root->path.string());
+    }
+    add_subtree(state, "", true);
+}
+
 void mark_dirty(WatchState& state, size_t events, bool removed, const std::string& removed_rel) {
     const auto now = std::chrono::steady_clock::now();
     state.pending_events += events;
@@ -252,10 +277,15 @@ void mark_dirty(WatchState& state, size_t events, bool removed, const std::strin
 }
 
 void process_event(WatchState& state, const struct inotify_event* ev,
-                   std::vector<std::string>& pending_adds) {
+                   std::vector<std::string>& pending_adds, bool& overflow) {
     if ((ev->mask & IN_Q_OVERFLOW) != 0) {
-        notice("[watch] warning: inotify 이벤트 큐가 넘쳐 일부 이벤트를 놓쳤습니다");
-        mark_dirty(state, 1, false, std::string());
+        notice("[watch] warning: inotify 이벤트 큐가 넘쳐 일부 이벤트를 놓쳤습니다 — 감시를 다시 구성합니다");
+        overflow = true;
+        return;
+    }
+    if (ev->wd == state.root_wd &&
+        (ev->mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF)) != 0) {
+        state.root_lost = true;
         return;
     }
     if ((ev->mask & IN_IGNORED) != 0) {
@@ -298,7 +328,11 @@ void process_event(WatchState& state, const struct inotify_event* ev,
 void drain_events(WatchState& state) {
     alignas(struct inotify_event) char buf[kBufferBytes];
     std::vector<std::string> pending_adds;
+    bool overflow = false;
     for (;;) {
+        if (overflow || state.root_lost) {
+            break;
+        }
         const ssize_t n = ::read(state.fd, buf, sizeof buf);
         if (n < 0) {
             if (errno == EINTR) {
@@ -320,9 +354,20 @@ void drain_events(WatchState& state) {
             if (offset + entry_size > static_cast<size_t>(n)) {
                 break;
             }
-            process_event(state, ev, pending_adds);
+            process_event(state, ev, pending_adds, overflow);
             offset += entry_size;
+            if (overflow || state.root_lost) {
+                break;
+            }
         }
+    }
+    if (overflow) {
+        rebuild_watches(state);
+        mark_dirty(state, 1, false, std::string());
+        return;
+    }
+    if (state.root_lost) {
+        return;
     }
     for (const std::string& rel : pending_adds) {
         if (state.rel_to_wd.find(rel) == state.rel_to_wd.end()) {
@@ -388,13 +433,14 @@ int run_watch(const store::Root& root, const WatchOptions& opts) {
         throw Error("inotify를 초기화하지 못했습니다 — " + root.path.string());
     }
     struct FdGuard {
-        int fd;
+        WatchState* state;
         ~FdGuard() {
-            if (fd >= 0) {
-                ::close(fd);
+            if (state->fd >= 0) {
+                ::close(state->fd);
+                state->fd = -1;
             }
         }
-    } fd_guard{state.fd};
+    } fd_guard{&state};
 
     add_subtree(state, "", true);
     notice("watching " + root.path.string() + " (debounce=" + std::to_string(state.debounce_ms) +
@@ -407,6 +453,10 @@ int run_watch(const store::Root& root, const WatchOptions& opts) {
         const int rc = ::poll(&pfd, 1, 50);
         if (rc > 0 && (pfd.revents & POLLIN) != 0) {
             drain_events(state);
+        }
+        if (state.root_lost) {
+            notice("[watch] warning: 감시 경로가 삭제되거나 이동되었습니다 — " + root.path.string());
+            return 1;
         }
         if (g_stop_flag != 0) {
             break;

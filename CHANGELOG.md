@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-29
+
+Review fixes for the Linux backend and release packaging.
+
+### Fixed
+
+- Linux watcher rebuilds the whole inotify watch table on queue overflow (closes the old fd and rescans the tree) instead of leaving watches stale, and exits with an error if the watched root is deleted or moved instead of polling a dead fd forever.
+- Linux x64 release binaries are now built in an Ubuntu 20.04 container with static libstdc++/libgcc, giving a glibc 2.31 baseline (Ubuntu 20.04+, Debian 11+) instead of inheriting the latest `ubuntu-latest` glibc/libstdc++ floor. Release jobs for Windows and Linux also verify the tag matches `include/rewind/version.hpp`.
+- `platform_linux.cpp`: fixed a double-close in the copy fallback, guarded zero-length writes against infinite loops, retried changed xattr size queries (`ERANGE`), surface `user.*` xattr copy failures instead of dropping them silently, and preserve symlink timestamps.
+- CMake suppresses Clang 18+ `-Wmissing-designated-field-initializers` under `-Werror` (probed per compiler) so documented Clang builds keep working.
+- Tests: added a Linux symlink mtime/target preservation test and made the non-reflink rejection test probe `/tmp` and `/dev/shm` instead of silently skipping when `/tmp` supports reflinks.
+- Docs: clarified Linux runtime dependency (glibc 2.31+), xattr/symlink preservation wording, watcher root-loss behavior, and the demo heading.
+
 ## [0.3.0] - 2026-12-28
 
 Linux support (`FICLONE` reflinks + `inotify`).
@@ -120,7 +133,8 @@ Measured on Apple M5, 24 GiB RAM, macOS 27.2.1, APFS, Release build (`rewind_ben
 - `undo` / `restore --last` toggle because restores save a `pre-restore` snapshot first.
 - Some status messages are Korean-only.
 
-[Unreleased]: https://github.com/jeonjw85/rewindfs/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/jeonjw85/rewindfs/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/jeonjw85/rewindfs/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/jeonjw85/rewindfs/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/jeonjw85/rewindfs/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/jeonjw85/rewindfs/compare/v0.1.0...v0.2.0

@@ -115,17 +115,29 @@ void copy_file_bytes(const fs::path& src, const fs::path& dst) {
                 err = errno;
                 break;
             }
+            if (w == 0) {
+                err = EIO;
+                break;
+            }
             off += w;
         }
         if (err != 0) {
             break;
         }
     }
-    if (err == 0 && ::close(d) != 0) {
-        err = errno;
+    // close() releases the descriptor on Linux even when it reports an error,
+    // so never close d a second time on the cleanup path.
+    bool d_open = true;
+    if (err == 0) {
+        if (::close(d) != 0) {
+            err = errno;
+        }
+        d_open = false;
     }
     if (err != 0) {
-        ::close(d);
+        if (d_open) {
+            ::close(d);
+        }
         ::unlink(dst.c_str());
     }
     ::close(s);
@@ -230,6 +242,9 @@ bool clone_supported(const fs::path& dir,
             }
             break;
         }
+        if (n == 0) {
+            break;
+        }
         written_total += static_cast<size_t>(n);
     }
     const int close_rc = ::close(fd);
@@ -274,39 +289,72 @@ void clone_directory(const fs::path& src, const fs::path& dst) {
 }
 
 void copy_xattrs(const fs::path& src, const fs::path& dst) {
-    const ssize_t size = ::llistxattr(src.c_str(), nullptr, 0);
-    if (size <= 0) {
+    std::vector<char> names;
+    bool listed = false;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const ssize_t size = ::llistxattr(src.c_str(), nullptr, 0);
+        if (size <= 0) {
+            return;
+        }
+        names.resize(static_cast<size_t>(size));
+        const ssize_t got = ::llistxattr(src.c_str(), names.data(), names.size());
+        if (got < 0) {
+            if (errno == ERANGE) {
+                continue;  // xattrs changed between the size query and the read
+            }
+            return;
+        }
+        names.resize(static_cast<size_t>(got));
+        listed = true;
+        break;
+    }
+    if (!listed || names.empty()) {
         return;
     }
-    std::vector<char> names(static_cast<size_t>(size));
-    const ssize_t got = ::llistxattr(src.c_str(), names.data(), names.size());
-    if (got <= 0) {
-        return;
-    }
-    const size_t total = static_cast<size_t>(got) < names.size() ? static_cast<size_t>(got) : names.size();
     size_t offset = 0;
-    while (offset < total) {
+    while (offset < names.size()) {
         const char* name = names.data() + offset;
-        const size_t name_len = ::strnlen(name, total - offset);
-        if (name_len == 0 || name_len == total - offset) {
+        const size_t name_len = ::strnlen(name, names.size() - offset);
+        if (name_len == 0 || name_len == names.size() - offset) {
             break;
         }
         offset += name_len + 1;
-        const ssize_t value_size = ::lgetxattr(src.c_str(), name, nullptr, 0);
+        ssize_t value_size = -1;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            value_size = ::lgetxattr(src.c_str(), name, nullptr, 0);
+            if (value_size < 0 && errno == ERANGE) {
+                continue;
+            }
+            break;
+        }
         if (value_size < 0) {
             continue;
         }
         std::vector<char> value(static_cast<size_t>(value_size > 0 ? value_size : 1));
         if (value_size > 0) {
-            const ssize_t fetched = ::lgetxattr(src.c_str(), name, value.data(), value.size());
+            ssize_t fetched = -1;
+            for (int attempt = 0; attempt < 4; ++attempt) {
+                fetched = ::lgetxattr(src.c_str(), name, value.data(), value.size());
+                if (fetched < 0 && errno == ERANGE) {
+                    continue;
+                }
+                break;
+            }
             if (fetched < 0) {
                 continue;
             }
             value.resize(static_cast<size_t>(fetched));
         }
-        // Some namespaces (security.*, trusted.*) may be read-only or require
-        // privileges in the destination; xattr copy is best-effort there.
-        ::lsetxattr(dst.c_str(), name, value_size > 0 ? value.data() : "", value_size > 0 ? value.size() : 0, 0);
+        const size_t len = value_size > 0 ? value.size() : 0;
+        if (::lsetxattr(dst.c_str(), name, len > 0 ? value.data() : "", len, 0) != 0) {
+            const int err = errno;
+            // Privileged namespaces (security.*, trusted.*, system ACLs) may
+            // be read-only or require privileges in the destination; user.* is
+            // ordinary payload metadata and must not be dropped silently.
+            if (::strncmp(name, "user.", 5) == 0) {
+                throw_errno(dst, err);
+            }
+        }
     }
 }
 
@@ -345,6 +393,10 @@ void clone_link(const fs::path& src, const fs::path& dst) {
         buf.resize(buf.size() * 2);
     }
     if (::symlink(target.c_str(), dst.c_str()) != 0) {
+        throw_errno(dst);
+    }
+    const struct timespec times[2] = {st.st_atim, st.st_mtim};
+    if (::utimensat(AT_FDCWD, dst.c_str(), times, AT_SYMLINK_NOFOLLOW) != 0) {
         throw_errno(dst);
     }
 }

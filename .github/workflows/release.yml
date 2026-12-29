@@ -32,6 +32,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify tag matches version
+        shell: pwsh
+        run: |
+          $match = Select-String -Path include\rewind\version.hpp -Pattern 'kVersion\s*=\s*"([^"]+)"'
+          if (-not $match) { throw "kVersion not found in include/rewind/version.hpp" }
+          $version = $match.Matches[0].Groups[1].Value
+          if ("v$version" -ne $env:GITHUB_REF_NAME) {
+            throw "tag $env:GITHUB_REF_NAME does not match version v$version"
+          }
+
       - name: Build rewind.exe (Release, x64)
         run: cmake -S . -B build -A x64 && cmake --build build --config Release --target rewind
 
@@ -55,15 +65,37 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build rewind (Release, x64)
+      - name: Verify tag matches version
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target rewind
+          header="$(sed -n 's/.*kVersion[^"]*"\([^"]*\)".*/\1/p' include/rewind/version.hpp)"
+          if [[ "${GITHUB_REF_NAME}" != "v${header}" ]]; then
+            echo "tag ${GITHUB_REF_NAME} does not match version v${header}" >&2
+            exit 1
+          fi
+
+      - name: Build rewind (Release, x64, glibc 2.31 baseline)
+        run: |
+          docker run --rm --platform linux/amd64 -v "${PWD}:/src" -w /src ubuntu:20.04 bash -c '
+            set -euo pipefail
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq
+            apt-get install -y -qq build-essential curl ca-certificates tar >/dev/null
+            curl -fsSL https://github.com/Kitware/CMake/releases/download/v3.27.9/cmake-3.27.9-linux-x86_64.tar.gz -o /tmp/cmake.tar.gz
+            tar -xzf /tmp/cmake.tar.gz -C /opt
+            export PATH=/opt/cmake-3.27.9-linux-x86_64/bin:$PATH
+            cmake -S . -B /tmp/rewind-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+            cmake --build /tmp/rewind-build --target rewind
+            cp /tmp/rewind-build/rewind /src/rewind-linux
+            ldd /tmp/rewind-build/rewind || true
+          '
+          sudo chown "$(id -u):$(id -g)" rewind-linux
+          chmod 755 rewind-linux
+          file rewind-linux || true
 
       - name: Package Linux tarball
         run: |
           mkdir -p stage/rewind
-          cp build/rewind stage/rewind/rewind
+          cp rewind-linux stage/rewind/rewind
           chmod 755 stage/rewind/rewind
           TAR_NAME="rewindfs-${GITHUB_REF_NAME}-linux-x64.tar.gz"
           tar -C stage -czf "${TAR_NAME}" rewind

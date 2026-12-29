@@ -68,7 +68,7 @@ EOF
 cp app.txt "${WORK_DIR}/app.txt.expected"
 cp src/app.txt "${WORK_DIR}/src-app.txt.expected"
 
-heading "rewindfs demo — a time machine for any folder on APFS"
+heading "rewindfs demo — a time machine for any folder"
 show_cmd "rewind --version"
 "${REWIND_BIN}" --version
 

@@ -17,7 +17,7 @@
 # `gh release create`.
 set -euo pipefail
 
-VERSION="0.3.0"
+VERSION="0.3.1"
 PROJECT_NAME="rewindfs"
 DEFAULT_REPO_SLUG="jeonjw85/rewindfs"
 TAR_NAME="${PROJECT_NAME}-v${VERSION}-macos-universal.tar.gz"
